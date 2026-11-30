@@ -7,11 +7,12 @@
     ["CNC Router", ["cnc", "check", "spoil", "holes"]],
     ["Shop Calculators", ["drilltap", "cutlist", "weight", "bend", "manual", "convert"]],
     ["FRC Engineering", ["drive", "elevator", "arm", "flywheel", "belts", "elec", "pneu", "budget"]],
-    ["Our Shop", ["tools", "tested", "joblog", "inventory", "maint", "settings"]],
+    ["Our Shop", ["tools", "tested", "mats", "joblog", "inventory", "maint", "settings"]],
     ["Guides", ["safety", "omio", "cam", "trouble", "materials", "links"]],
   ];
   const groupOf = id => (GROUPS.find(([, ids]) => ids.includes(id)) || [])[0];
-  const DATA_PAGES = new Set(["tools", "tested", "joblog", "inventory", "maint"]);
+  const DATA_PAGES = new Set(["tools", "tested", "mats", "joblog", "inventory", "maint"]);
+  const FRC_GROUP = "FRC Engineering";
 
   // ------------------------------------------------------------------ shared data
   App.load = async () => {
@@ -22,6 +23,22 @@
     return d;
   };
   App.machine = () => (App.data && App.data.settings) || {};
+  /** The machine pack ("omio-x8" by default, or "none"): machine-specific starter data, advice and guide. */
+  App.pack = () => App.machine().machine_pack || "omio-x8";
+  App.isOmio = () => App.pack() === "omio-x8";
+  App.packMachine = () => (App.isOmio() ? "OMIO X8" : "");
+  App.frcOn = () => App.machine().frc_pages !== false;
+  /** Materials from the shop's table, as [key, name] pairs (optionally only endmill or only surfacing materials). */
+  App.materials = () => (App.data && App.data.materials) || [];
+  App.material = key => App.materials().find(m => m.key === key) || null;
+  App.matLabel = key => { const m = App.material(key); return m ? m.name : key; };
+  App.matOptions = which => App.materials().filter(m => !which || (which === "surface") === (m.kind === "surface")).map(m => [m.key, m.name]);
+  App.isSurface = key => { const m = App.material(key); return m ? m.kind === "surface" : key === "spoilboard"; };
+  App.matSpec = key => { const m = App.material(key); return m ? Cnc.materialFromRow(m) : undefined; };
+  /** Writes need a sign-in when SHOP_WRITE_PASSWORD is set on the server. */
+  App.locked = () => !!(App.data && App.data.auth && App.data.auth.required && !App.data.auth.signed_in);
+  /** A page is shown in the menu unless it belongs to a switched-off area. */
+  App.pageOn = id => { const p = App.pages[id]; return !!p && !(p.when && !p.when()) && !(groupOf(id) === FRC_GROUP && !App.frcOn()); };
   App.toolById = id => (App.data.tools || []).find(t => t.id === +id);
   App.reload = async () => { await App.load(); updateBadges(); if (DATA_PAGES.has(currentId())) App.rerender(); };
   App.save = async (entity, id, body) => {
@@ -43,7 +60,7 @@
   // ------------------------------------------------------------------ routing
   const currentId = () => {
     const h = location.hash.replace(/^#\/?/, "").split("?")[0];
-    return App.pages[h] ? h : "cnc";
+    return App.pages[h] && App.pageOn(h) ? h : "cnc";
   };
   App.rerender = () => show();
   App.go = id => { location.hash = "#/" + id; };
@@ -98,13 +115,29 @@
   }
   function buildNav() {
     const nav = $("#nav");
-    nav.innerHTML = GROUPS.map(([g, ids], n) => html`<div class="navgroup"><button type="button" class="navhead" data-gh="${g}" aria-expanded="false" aria-controls="ng${n}">${g}<span class="badge" data-gbadge="${g}" hidden></span><span class="chev" aria-hidden="true"></span></button><div class="navitems" id="ng${n}" hidden>${ids.filter(i => App.pages[i]).map(i => html`<a href="#/${i}" data-id="${i}">${App.pages[i].title}<span class="badge" data-badge="${i}" hidden></span></a>`)}</div></div>`.s).join("");
-    nav.insertAdjacentHTML("beforeend", html`<div class="navfoot">No login: anyone on the team can edit shared data. Backups are automatic.</div>`.s);
-    nav.addEventListener("click", e => {
-      const h = e.target.closest(".navhead");
-      if (h) setGroup(h.dataset.gh, h.getAttribute("aria-expanded") !== "true");
-    });
+    const groups = GROUPS.map(([g, ids]) => [g, ids.filter(i => App.pageOn(i))]).filter(([, ids]) => ids.length);
+    nav.innerHTML = groups.map(([g, ids], n) => html`<div class="navgroup"><button type="button" class="navhead" data-gh="${g}" aria-expanded="false" aria-controls="ng${n}">${g}<span class="badge" data-gbadge="${g}" hidden></span><span class="chev" aria-hidden="true"></span></button><div class="navitems" id="ng${n}" hidden>${ids.map(i => html`<a href="#/${i}" data-id="${i}">${App.pages[i].title}<span class="badge" data-badge="${i}" hidden></span></a>`)}</div></div>`.s).join("");
+    const auth = App.data && App.data.auth;
+    const foot = !auth || !auth.required ? "No login: anyone on the team can edit shared data. Backups are automatic."
+      : auth.signed_in ? "Signed in: you can edit shared data. Backups are automatic."
+        : "Anyone can look things up. Editing shared data needs the shop password (Settings & Backups).";
+    nav.insertAdjacentHTML("beforeend", html`<div class="navfoot">${foot}</div>`.s);
+    if (!nav.dataset.wired) {
+      nav.dataset.wired = "1";
+      nav.addEventListener("click", e => {
+        const h = e.target.closest(".navhead");
+        if (h) setGroup(h.dataset.gh, h.getAttribute("aria-expanded") !== "true");
+      });
+    }
   }
+  /** Rebuild the menu after settings change which areas are shown (or after signing in/out). */
+  App.refreshNav = () => {
+    buildNav();
+    updateBadges();
+    const id = currentId(), link = $(`#nav a[data-id="${id}"]`);
+    if (link) link.setAttribute("aria-current", "page");
+    if (groupOf(id)) setGroup(groupOf(id), true);
+  };
   function setBadge(id, n, bad) {
     const b = $(`[data-badge="${id}"]`);
     if (!b) return;
@@ -157,7 +190,7 @@
     const run = () => {
       const q = input.value.trim().toLowerCase();
       if (!q) { out.hidden = true; out.innerHTML = ""; return; }
-      const hits = Object.values(App.pages).filter(p => (p.title + " " + (p.keywords || "")).toLowerCase().includes(q)).slice(0, 8);
+      const hits = Object.values(App.pages).filter(p => App.pageOn(p.id) && (p.title + " " + (p.keywords || "")).toLowerCase().includes(q)).slice(0, 8);
       out.hidden = false;
       out.innerHTML = hits.length ? hits.map(p => html`<a href="#/${p.id}">${p.title}</a>`.s).join("") : '<div class="mut pad">No match</div>';
     };
