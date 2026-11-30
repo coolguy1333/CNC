@@ -419,7 +419,7 @@ test("a second visitor sees changes made by the first", { skip }, async () => {
 test("garbage in the boxes never breaks a calculator page", { skip }, async () => {
   const page = await newPage();
   const ids = await pageIds(page);
-  const calculators = ids.filter(id => !["tools", "tested", "joblog", "inventory", "maint", "settings", "safety", "omio", "trouble", "materials", "links", "budget"].includes(id));
+  const calculators = ids.filter(id => !["tools", "tested", "mats", "joblog", "inventory", "maint", "settings", "safety", "omio", "trouble", "materials", "links", "budget"].includes(id));
   const weird = ["", "0", "-5", "1e9", "0.0001"];
   const bad = /NaN|Infinity|undefined|\[object|null/;
   const outputOf = () => page.evaluate(() => document.querySelector("#main").innerText);
@@ -700,4 +700,45 @@ test("record tables fit the screen, on a desktop and on a phone", { skip }, asyn
     }
     await page.ctx.close();
   }
+});
+
+test("settings: FRC switch, machine pack and the materials page", { skip }, async () => {
+  const page = await newPage();
+  const navIds = () => page.$$eval("#nav a", as => as.map(a => a.dataset.id));
+  let ids = await pageIds(page);
+  assert.ok(ids.includes("drive") && ids.includes("omio") && ids.includes("mats"));
+  // FRC pages are on by default; the switch hides the whole folder
+  await go(page, "settings");
+  assert.equal(await page.isChecked("#f_frc_pages"), true);
+  await page.uncheck("#f_frc_pages");
+  await page.click("#ssave");
+  await page.waitForSelector("#toast.show");
+  ids = await navIds();
+  assert.ok(!ids.includes("drive") && !ids.includes("budget"), "FRC pages hidden");
+  assert.equal(await page.locator('.navhead[data-gh="FRC Engineering"]').count(), 0);
+  // the "none" machine pack hides the OMIO guide and OMIO advice text
+  await page.selectOption("#f_machine_pack", "none");
+  await page.click("#ssave");
+  await page.waitForFunction(() => !document.querySelector('#nav a[data-id="omio"]'));   // the toast may still be up from the last save
+  ids = await navIds();
+  assert.ok(!ids.includes("omio"), "OMIO guide hidden");
+  await page.waitForFunction(() => { const p = document.querySelector("#main .card p.mut.small"); return p && /calculator stays/.test(p.textContent) && !/OMIO/.test(p.textContent); });
+  // materials come from the shop's table
+  await go(page, "mats");
+  const text = await page.locator("#main").innerText();
+  for (const m of ["Aluminum", "Polycarbonate", "Spoilboard"]) assert.match(text, new RegExp(m));
+  const delrin = await api(page, "POST", "api/materials", { key: "delrin", name: "Delrin", kind: "cut" });
+  await page.reload();
+  await go(page, "cnc");
+  await page.click('#main .seg button:has-text("Delrin")');
+  assert.match(await tileText(page, "Spindle speed"), /rpm/);
+  // put everything back for the other tests
+  await api(page, "DELETE", "api/materials/" + delrin.id);
+  await api(page, "PUT", "api/settings", { frc_pages: true, machine_pack: "omio-x8" });
+  await page.reload();
+  await page.waitForSelector("#nav a");
+  ids = await navIds();
+  assert.ok(ids.includes("drive") && ids.includes("omio"));
+  assert.deepEqual(page.problems, []);
+  await page.ctx.close();
 });
