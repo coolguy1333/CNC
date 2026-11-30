@@ -1,10 +1,10 @@
-/* Shared shop data pages (tool library, tested settings, job log, inventory, maintenance) and settings/backups. */
+/* Shared shop data pages (tool library, tested settings, materials, job log, inventory, maintenance) and settings/backups. */
 (function () {
   "use strict";
   const { html, $, $$, U, fmt, group, table, note, tile, tiles, openForm, toast, api, store, download, confirmDialog } = App;
   const IN = 25.4;
-  const MATS = [["aluminum", "Aluminum"], ["polycarbonate", "Polycarbonate"], ["spoilboard", "Spoilboard"]];
-  const MAT_LABEL = Object.fromEntries(MATS);
+  const MATS = () => App.matOptions();      // from the shop's materials table
+  const matLabel = key => App.matLabel(key);
   const OPS = [...Object.entries(Cnc.OPS).map(([k, o]) => [k, o.label]), ["surface", "Surfacing (facemill)"]];
   const today = () => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
   const toolName = id => { const t = id ? App.toolById(id) : null; return t ? t.name : id ? "(deleted tool)" : "–"; };
@@ -29,7 +29,7 @@
           <section class="card">
             ${rows.length > 6 ? html`<div class="field"><label for="flt">Filter</label><input id="flt" type="search" placeholder="Type to filter…" value="${filterText}"></div>` : ""}
             <div id="list"></div>
-            ${cfg.foot || ""}
+            ${typeof cfg.foot === "function" ? cfg.foot() : cfg.foot || ""}
           </section>`.s;
         const draw = () => {
           const q = filterText.trim().toLowerCase();
@@ -106,7 +106,8 @@
       ["Tested settings", t => (App.data.recipes || []).filter(r => r.tool_id === t.id).length || "–"]],
     name: t => t.name,
     deleteWarning: t => { const n = (App.data.recipes || []).filter(r => r.tool_id === t.id).length; return n ? `Its ${n} tested setting${n > 1 ? "s" : ""} will be deleted too.` : ""; },
-    foot: html`<p class="mut small foot">Deleted one of the built-in tools by accident? <button class="btn link" id="restore">Restore built-in tools</button> (anything you edited stays as it is).</p>`,
+    // only the OMIO X8 machine pack ships built-in tools
+    foot: () => (App.isOmio() ? html`<p class="mut small foot">Deleted one of the built-in tools by accident? <button class="btn link" id="restore">Restore built-in tools</button> (anything you edited stays as it is).</p>` : ""),
     after: root => {
       const b = $("#restore", root);
       if (b) b.onclick = async () => {
@@ -140,11 +141,38 @@
     ],
     blank: () => ({ tool_id: ((App.data.tools || [])[0] || {}).id || 0 }),
     sort: (a, b) => toolName(a.tool_id).localeCompare(toolName(b.tool_id)) || a.material.localeCompare(b.material) || a.id - b.id,
-    columns: [["Tool", r => html`<b>${toolName(r.tool_id)}</b>${presetName(r)}`], ["Material", r => MAT_LABEL[r.material]], ["Spindle", r => group(r.rpm) + " rpm"],
+    columns: [["Tool", r => html`<b>${toolName(r.tool_id)}</b>${presetName(r)}`], ["Material", r => matLabel(r.material)], ["Spindle", r => group(r.rpm) + " rpm"],
       ["Feed", r => { const [a, b] = U.both("feed", r.feed_mm); return html`${a}<span class="sub">${b}</span>`; }], ["Depth per pass", r => (r.doc_mm ? U.fmt("len", r.doc_mm, 4) : "–")],
       ["Rating", r => html`<span class="stars">${"★".repeat(r.rating)}</span>`]],
-    searchText: r => toolName(r.tool_id) + " " + MAT_LABEL[r.material],
-    name: r => `${toolName(r.tool_id)} in ${MAT_LABEL[r.material]}`,
+    searchText: r => toolName(r.tool_id) + " " + matLabel(r.material),
+    name: r => `${toolName(r.tool_id)} in ${matLabel(r.material)}`,
+  });
+
+  // ------------------------------------------------------------------ Materials
+  const usedBy = key => (App.data.recipes || []).filter(r => r.material === key).length;
+  crudPage({
+    id: "mats", title: "Materials", entity: "materials", noun: "material", keywords: "materials aluminum polycarbonate mdf spoilboard sfm chipload add material",
+    intro: "What the shop cuts. Feeds & Speeds, tested settings and the job log pick from this list. The three built-in ones are calibrated to the team's tested cuts.",
+    foldLabel: "Cutting numbers", empty: "No materials. Add one so the calculators have something to work with.",
+    fields: () => [
+      { id: "name", label: "Name", type: "text", max: 60, def: "", wide: true, placeholder: "e.g. Delrin (acetal)" },
+      { id: "key", label: "Short key (lowercase, can't be changed later)", type: "text", max: 40, def: "", placeholder: "e.g. delrin" },
+      { id: "kind", label: "Cut with", type: "select", def: "cut", options: [["cut", "Endmill (slots, pockets, profiles)"], ["surface", "Facemill (surfacing a spoilboard)"]] },
+      { id: "notes", label: "Notes", type: "textarea", def: "", wide: true },
+      { id: "sfm_carbide", adv: true, label: "Surface speed, carbide (SFM)", type: "num", dp: 0, def: 1000 },
+      { id: "sfm_hss", adv: true, label: "Surface speed, HSS (SFM)", type: "num", dp: 0, def: 300 },
+      { id: "fz", adv: true, label: "Chipload per tooth (× diameter, full slot)", type: "num", def: 0.02, hint: "Aluminum is 0.0157, polycarbonate 0.0357." },
+      { id: "doc", adv: true, label: "Slot depth per pass (× diameter)", type: "num", def: 0.5 },
+      { id: "doc_cap", adv: true, label: "Never deeper than (× diameter)", type: "num", def: 1 },
+      { id: "plunge", adv: true, label: "Plunge feed for a 4.6 mm tool (mm/min)", type: "num", dp: 0, def: 500 },
+      { id: "ramp", adv: true, label: "Ramp feed (fraction of the cutting feed)", type: "num", def: 0.7 },
+      { id: "kc", adv: true, label: "Specific cutting force (N/mm²)", type: "num", dp: 0, def: 500, hint: "Used for the spindle load estimate. Aluminum 700, polycarbonate 150." },
+    ],
+    sort: (a, b) => a.id - b.id,
+    columns: [["Material", m => html`<b>${m.name}</b><span class="sub">${m.key}</span>`], ["Cut with", m => (m.kind === "surface" ? "Facemill" : "Endmill")],
+      ["Tested settings", m => usedBy(m.key) || "–"]],
+    name: m => m.name,
+    deleteWarning: m => (usedBy(m.key) ? "It is still used by tested settings, so the server will refuse until those are changed or deleted." : ""),
   });
 
   // ------------------------------------------------------------------ Job log
@@ -181,7 +209,7 @@
     load: () => api("GET", "/api/joblog"), foldLabel: "Settings used", fields: jobFields, blank: () => ({ date: today(), operator: store.get("operator", "") }),
     sort: (a, b) => (b.date || "").localeCompare(a.date || "") || b.id - a.id,
     columns: [["Date", j => j.date], ["Job", j => html`<b>${j.name}</b>${j.notes ? html`<span class="sub">${j.notes}</span>` : ""}`], ["Who", j => j.operator || "–"],
-      ["Material", j => html`${MAT_LABEL[j.material]}<span class="sub">${toolName(j.tool_id)}${j.thickness_mm ? ", " + U.fmt("len", j.thickness_mm, 3) : ""}</span>`],
+      ["Material", j => html`${matLabel(j.material)}<span class="sub">${toolName(j.tool_id)}${j.thickness_mm ? ", " + U.fmt("len", j.thickness_mm, 3) : ""}</span>`],
       ["Settings", j => (j.rpm ? html`${group(j.rpm)} rpm, ${U.both("feed", j.feed_mm)[0]}${j.minutes ? html`<span class="sub">${fmt(j.minutes, 1)} min</span>` : ""}` : "–")],
       ["Result", j => html`<span class="badge ${j.result === "great" ? "ok" : j.result === "bad" ? "bad" : "info"}">${j.result}</span>`]],
     csv: [["Date", j => j.date], ["Job", j => j.name], ["Operator", j => j.operator], ["Material", j => j.material], ["Tool", j => toolName(j.tool_id)], ["Thickness mm", j => j.thickness_mm],
@@ -232,7 +260,7 @@
     empty: "No tasks yet.",
     fields: () => [
       { id: "task", label: "Task", type: "text", max: 120, def: "", wide: true },
-      { id: "machine", label: "Machine", type: "text", max: 60, def: "OMIO X8" },
+      { id: "machine", label: "Machine", type: "text", max: 60, def: App.packMachine() },
       { id: "interval_days", label: "Repeat every (days, 0 = as needed)", type: "int", def: 30, dp: 0 },
       { id: "last_done", label: "Last done", type: "date", def: "" },
       { id: "notes", label: "Notes", type: "textarea", def: "", wide: true },
@@ -254,6 +282,9 @@
   // ================================================================== Settings & data
   const setFields = [
     { id: "units", label: "Default units for new visitors", type: "select", def: "in", options: [["in", "Inches / pounds"], ["mm", "Millimetres / kilograms"]] },
+    { id: "machine_pack", label: "Machine pack", type: "select", def: "omio-x8", options: [["omio-x8", "OMIO X8 (WCP)"], ["none", "None (generic CNC router)"]],
+      hint: "OMIO X8 adds its starter tools, tested settings, guide and advice. Switching never deletes anything." },
+    { id: "frc_pages", type: "check", label: "FRC pages", checkLabel: "Show the FRC Engineering pages", def: true },
     { id: "max_rpm", label: "Maximum spindle speed (rpm)", type: "num", dp: 0, def: 24000 },
     { id: "max_feed_mm", label: "Maximum cutting feed", type: "feed", def: 4000 },
     { id: "table_x_mm", label: "Table travel, X", type: "len", def: 565 },
@@ -269,22 +300,30 @@
     id: "settings", title: "Settings & Backups", keywords: "settings machine limits max rpm feed backup restore export import units spindle travel weight limit",
     async render(root) {
       const vals = Object.assign({}, App.data.settings);
+      const auth = App.data.auth || {};
       let backups = [];
       try { backups = (await api("GET", "/api/backups")).backups || []; } catch (e) { /* the list is a nicety; the page works without it */ }
       root.innerHTML = html`
         <h1>Settings &amp; Backups</h1>
         <div class="grid2">
           <section class="card"><h2>Machine limits</h2>
-            <p class="mut small">The defaults match the OMIO X8. Every calculator stays inside these limits.</p>
+            <p class="mut small">${App.isOmio() ? "The defaults match the OMIO X8. " : ""}Every calculator stays inside these limits.</p>
             <div id="sform"></div><div class="err" id="serr" role="alert" hidden></div>
             <div class="dact"><button class="btn pri" id="ssave">Save</button></div></section>
+          ${auth.required ? html`<section class="card"><h2>Editing password</h2>
+            ${auth.signed_in ? html`<p class="mut small">You're signed in on this device and can change shared data.</p>
+              <div class="dact"><button class="btn" id="signout">Sign out</button></div>`
+            : html`<p class="mut small">Anyone can look things up, but changing shared data needs the shop password.</p>
+              <div class="field"><label for="shoppw">Shop password</label><input id="shoppw" type="password" autocomplete="current-password" maxlength="200"></div>
+              <div class="err" id="pwerr" role="alert" hidden></div>
+              <div class="dact"><button class="btn pri" id="signin">Sign in</button></div>`}</section>` : ""}
           <section class="card"><h2>Backups</h2>
             <p class="mut small">Snapshots are taken automatically (on start, every few hours of edits, and before any restore or import). Restoring puts the shared data back exactly as it was.</p>
             <div class="btns"><button class="btn pri" id="bnow">Back up now</button><button class="btn" id="bdl">Download everything</button><label class="btn">Restore from file…<input type="file" id="bfile" accept="application/json,.json" hidden></label></div>
             ${backups.length ? table(["Snapshot", "Size", ""], backups.slice(0, 12).map(b => [new Date(b.time * 1000).toLocaleString(), fmt(b.size / 1024, 0) + " KB", html`<button class="btn sm" data-restore="${b.name}">Restore</button>`])) : html`<p class="mut">No snapshots yet.</p>`}
           </section>
         </div>
-        <p class="mut small foot">Shop Toolkit ${App.data.version}. No login: anyone with the link can use and edit the shared data (tools, tested settings, job log, inventory, maintenance). Your units and last inputs stay in your own browser. All feeds and speeds are starting points: run a scrap test first.
+        <p class="mut small foot">Shop Toolkit ${App.data.version}. ${auth.required ? "Anyone with the link can look things up; editing needs the shop password" : "No login: anyone with the link can use and edit the shared data"} (tools, tested settings, job log, inventory, maintenance). Your units and last inputs stay in your own browser. All feeds and speeds are starting points: run a scrap test first.
           <button class="btn link" id="resetLocal">Forget my saved choices on this device</button></p>`.s;
       App.mountForm($("#sform", root), setFields, vals, "settings", () => {});
       $("#ssave", root).onclick = async () => {
@@ -292,9 +331,21 @@
         try {
           const body = Object.fromEntries(setFields.map(f => [f.id, vals[f.id] == null ? f.def : vals[f.id]]));
           await api("PUT", "/api/settings", body);
-          await App.load(); toast("Saved");
+          await App.load(); App.refreshNav(); toast("Saved"); App.rerender();   // pack-specific text on this page follows
         } catch (e) { err.textContent = App.friendlyError(e.message, setFields.map(f => Object.assign({}, f, { serverName: f.id }))); err.hidden = false; }
       };
+      const afterAuth = async msg => { await App.load(); App.refreshNav(); toast(msg); App.rerender(); };
+      const signin = $("#signin", root), signout = $("#signout", root);
+      if (signin) {
+        const go = async () => {
+          const err = $("#pwerr", root); err.hidden = true;
+          try { await api("POST", "/api/login", { password: $("#shoppw", root).value }); await afterAuth("Signed in"); }
+          catch (e) { err.textContent = e.message; err.hidden = false; }
+        };
+        signin.onclick = go;
+        $("#shoppw", root).addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+      }
+      if (signout) signout.onclick = async () => { try { await api("POST", "/api/logout", {}); await afterAuth("Signed out"); } catch (e) { toast(e.message, true); } };
       $("#bnow", root).onclick = async () => { try { await api("POST", "/api/backups", {}); toast("Backup saved"); App.rerender(); } catch (e) { toast(e.message, true); } };
       $("#bdl", root).onclick = async () => {
         try { const r = await fetch("/api/export"); if (!r.ok) throw new Error("Export failed"); download("shop-data-" + today() + ".json", await r.text(), "application/json"); }

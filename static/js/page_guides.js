@@ -1,4 +1,4 @@
-/* Written guides: shop safety, running the OMIO, troubleshooting, materials, links. Static content. */
+/* Written guides: shop safety, running the OMIO (OMIO X8 machine pack only), troubleshooting, materials, links. Static content. */
 (function () {
   "use strict";
   const { html, $, $$, store, toast } = App;
@@ -24,8 +24,8 @@
       $$(`[data-check="${b.dataset.reset}"] input`, root).forEach(i => { i.checked = false; });
     });
   }
-  const guide = (id, title, keywords, body) => App.register({
-    id, title, keywords,
+  const guide = (id, title, keywords, body, when) => App.register({
+    id, title, keywords, when,
     render(root) { root.innerHTML = html`<article class="card prose"><h1>${title}</h1>${body()}</article>`.s; wireChecklists(root); },
   });
   const link = (href, text) => html`<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
@@ -128,7 +128,7 @@
       <li>${link("https://docs.wcproducts.com/omio-cnc-router-x8-usb/misc/recommendations", "WCP's feeds and speeds recommendations")} (slotting aluminum with WCP endmills; they say values can be doubled or tripled for plastic and wood).</li>
       <li>${link("https://www.chiefdelphi.com/t/omio-router-user-instructions/396810", "Chief Delphi: Omio Router User Instructions")}</li>
       <li>${link("https://www.chiefdelphi.com/t/omio-cnc-first-setup/441637", "Chief Delphi: Omio CNC First Setup")}</li>
-    </ul>`);
+    </ul>`, () => App.isOmio());
 
   // ================================================================== CAM checklist
   guide("cam", "CAM Checklist", "cam fusion 360 toolpath contour pocket tabs stepdown ramp simulate post g-code units zero stock checklist program", () => html`
@@ -162,7 +162,7 @@
       "Run the simulation. Watch for the tool crossing clamps, rapids through the stock, or cuts deeper than the flute.",
       "Look at the machining time and compare it with the estimate from Feeds & Speeds.",
       "Post-process, open the G-code and read the first lines: units (G20 inches or G21 millimetres), work offset, spindle speed, the first moves.",
-      "The OMIO has no automatic tool changer: make sure the program pauses (or you run each tool as its own file) for any tool change.",
+      "If the machine has no automatic tool changer (the OMIO doesn't): make sure the program pauses (or you run each tool as its own file) for any tool change.",
       "Do an air cut with Z raised before the first real cut.",
     ])}
     <h2>After the run</h2>
@@ -247,7 +247,7 @@
   // ================================================================== Links
   const L = (href, title, text) => html`<li>${link(href, title)}<span class="mut"> — ${text}</span></li>`;
   guide("links", "Links & References", "links resources docs manual wcp thrifty bot chief delphi reca wpilib rev ctre andymark mcmaster", () => html`
-    <h2>Our machine and tools</h2>
+    ${App.isOmio() ? html`<h2>Our machine and tools</h2>
     <ul>
       ${L("https://wcproducts.com/products/omio-cnc-and-accessories", "OMIO CNC Router X8 (WCP-0341)", "the machine's store page")}
       ${L("https://docs.wcproducts.com/omio-cnc-router-x8-usb", "OMIO X8 documentation", "WCP's setup and operation guide")}
@@ -255,7 +255,7 @@
       ${L("https://www.thethriftybot.com/products/qty-2-5mm-carbide-single-flute-endmill", "Thrifty Bot 5 mm carbide single-flute endmill", "5 mm × 12 mm cut × 50 mm long, sold in pairs")}
       ${L("https://www.chiefdelphi.com/t/omio-router-user-instructions/396810", "Chief Delphi: Omio Router User Instructions", "community how-to")}
       ${L("https://www.chiefdelphi.com/t/omio-cnc-first-setup/441637", "Chief Delphi: Omio CNC First Setup", "first-time setup experiences")}
-    </ul>
+    </ul>` : ""}
     <h2>FRC rules</h2>
     <ul>
       ${L("https://www.frcmanual.com/2026/robot-construction-rules-(r)", "FRC Manual (2026): Robot Construction Rules", "weight, wiring, pneumatics and more. Check the current season's manual")}
