@@ -1,5 +1,21 @@
 {
   "type": "app",
   "health": "/api/health",
-  "memory_mb": 128
+  "memory_mb": 128,
+  "env": [
+    {
+      "name": "SHOP_WRITE_PASSWORD",
+      "description": "Optional. When set, anyone can still look things up, but changing shared data needs this password (signed in once per device). Leave empty for the open, no-login shop.",
+      "secret": true
+    },
+    {
+      "name": "ALLOWED_HOSTS",
+      "description": "Optional, recommended. Comma-separated host names this app answers to (for example shop.example.org). Requests for any other Host are refused, which blocks DNS-rebinding tricks. Empty = answer on any address."
+    },
+    {
+      "name": "MACHINE_PACK",
+      "description": "Starter data for a new install: omio-x8 (the OMIO X8's tools, tested settings, guide and advice) or none (a generic CNC router). Can be changed later on the Settings page.",
+      "default": "omio-x8"
+    }
+  ]
 }
