@@ -90,10 +90,22 @@ An existing `cnc.sqlite3` is converted in place on first start (a snapshot is ta
 and machine limits are kept; the materials table is gone because there are now exactly three materials; settings for
 other materials (brass, SRPP, etc.) are dropped from the live data but remain in the pre-upgrade snapshot.
 
+## Releases
+
+Versions (`vMAJOR.MINOR.PATCH`, kept in `VERSION`) and `CHANGELOG.md` are made automatically by
+[release-please](https://github.com/googleapis/release-please):
+
+- Start every commit message and PR title with `fix:` (patch) or `feat:` (minor); use `feat!:` for a breaking change.
+  Other types (`docs:`, `chore:`, `ci:`, `test:`, `refactor:`...) don't make a release.
+- Merge PRs with a **merge commit** (not squash), so every commit is counted.
+- release-please keeps one open release PR with the next version and changelog. Merge it to ship: that updates
+  `VERSION`, tags `vX.Y.Z` and publishes the GitHub release.
+
 ## Layout
 
 ```
 server.py            HTTP + SQLite backend (no dependencies)
+VERSION              release version (written by release-please, shown in the app)
 static/              the whole front end (plain JS, no build)
   js/cnc.js          router feeds & speeds model, spoilboard planner      (pure, unit-tested)
   js/shop.js         drills, threads, weights, cut list, bending, units   (pure, unit-tested)
