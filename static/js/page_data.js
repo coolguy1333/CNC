@@ -331,10 +331,12 @@
         try {
           const body = Object.fromEntries(setFields.map(f => [f.id, vals[f.id] == null ? f.def : vals[f.id]]));
           await api("PUT", "/api/settings", body);
-          await App.load(); App.refreshNav(); toast("Saved"); App.rerender();   // pack-specific text on this page follows
+          await App.load(); App.refreshNav();
+          await App.rerender();   // pack-specific text on this page follows; finished before "Saved" shows, so nothing races it
+          toast("Saved");
         } catch (e) { err.textContent = App.friendlyError(e.message, setFields.map(f => Object.assign({}, f, { serverName: f.id }))); err.hidden = false; }
       };
-      const afterAuth = async msg => { await App.load(); App.refreshNav(); toast(msg); App.rerender(); };
+      const afterAuth = async msg => { await App.load(); App.refreshNav(); await App.rerender(); toast(msg); };
       const signin = $("#signin", root), signout = $("#signout", root);
       if (signin) {
         const go = async () => {
