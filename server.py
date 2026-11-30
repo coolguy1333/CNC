@@ -37,7 +37,15 @@ AUTO_BACKUP_SECONDS = 6 * 3600
 RATE_CAP = 90                    # write requests per IP: burst size ...
 RATE_REFILL = 1.0                # ... and sustained requests per second
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
-APP_VERSION = "2.0"
+def _read_version():
+    """The release version, kept in VERSION by release-please (the only place it is written)."""
+    try:
+        return (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+APP_VERSION = _read_version()
 SCHEMA_VERSION = 2
 SEED_VERSION = 6
 
