@@ -65,6 +65,9 @@ class SeedAndStateTest(Base):
 
     def test_health_and_seed(self):
         self.assertEqual(self.req("GET", "/api/health")[1]["ok"], True)
+        version = (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(self.req("GET", "/api/health")[1]["version"], version)  # one version source: VERSION
         st = self.state()
         names = [t["name"] for t in st["tools"]]
         self.assertIn("Thrifty Bot 5 mm", names)
