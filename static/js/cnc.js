@@ -1,4 +1,4 @@
-/* CNC router feeds & speeds for the shop's OMIO X8. Pure functions (no DOM), so they are unit-tested in Node.
+/* CNC router feeds & speeds (defaults: the shop's OMIO X8). Pure functions (no DOM), so they are unit-tested in Node.
  * Lengths in mm, feeds in mm/min, speeds in rpm, forces in N, power in W.
  *
  * The model is calibrated to the team's tested settings (see tests/calc.test.js):
@@ -36,8 +36,18 @@
       label: "Polycarbonate", short: "Polycarbonate", sfm: { carbide: 1300, hss: 600 },
       fz: 0.0357, doc: 3.175 / 4.6, docCap: 1.5, plunge: 1016, ramp: 0.75, kc: 150,
     },
-    spoilboard: { label: "Spoilboard (MDF)", short: "Spoilboard", kc: 50 },
+    spoilboard: { label: "Spoilboard (MDF)", short: "Spoilboard", kc: 50, surface: true },
   };
+
+  /** A row of the shop's materials table -> the model's material spec. "surface" materials use the facemill model. */
+  function materialFromRow(row) {
+    return {
+      label: row.name, short: row.name, sfm: { carbide: row.sfm_carbide, hss: row.sfm_hss }, fz: row.fz, doc: row.doc,
+      docCap: row.doc_cap, plunge: row.plunge, ramp: row.ramp, kc: row.kc, surface: row.kind === "surface",
+    };
+  }
+  /** Machine-specific advice (spindle speed folklore etc.) only applies to the OMIO X8 machine pack, which is the default. */
+  const isOmio = machine => (machine.machine_pack || "omio-x8") === "omio-x8";
 
   // Facing the MDF spoilboard with the facemill, from the team's tested preset (63.5 mm, 5,000 rpm, 0.0381 mm/tooth).
   const FACE = { rimSpeed: 997, fz: 0.0381, doc: 0.508, docMax: 1.0, stepover: 0.7, plunge: 338.7 };
@@ -179,7 +189,7 @@
     return {
       rpm, vc, sfm: vc / FT, feed, fz, plunge: Math.min(feed, base.plunge || FACE.plunge), ramp: Math.min(feed, base.ramp || FACE.plunge),
       rampAngle: RAMP_ANGLE, rampLength: 0, doc, docPass, passes, ae, aeFrac: stepFrac, thin: 1, docLimit, feedCapped, tooLight: false,
-      proven: base.source === "tested", stick: 0, mrr: mrr * 60, power: (MATERIALS.spoilboard.kc * mrr) / 1000,
+      proven: base.source === "tested", stick: 0, mrr: mrr * 60, power: (ctx.M.kc * mrr) / 1000,
       availW: machine.spindle_w * Math.min(1, rpm / machine.max_rpm), force: 0, defl: 0, torque: 0,
     };
   }
@@ -191,12 +201,13 @@
   }
 
   /**
-   * recommend({material, tool, op, total_mm, stock_mm, stick_mm, cool, agg, machine, recipe, stepover})
+   * recommend({material, M, tool, op, total_mm, stock_mm, stick_mm, cool, agg, machine, recipe, stepover})
+   * M: the material spec (materialFromRow); defaults to the built-in one for `material`
    * tool: {actual_mm, flutes, flute_len_mm, overall_mm, mat: 'carbide'|'hss', kind, feed_factor, nominal_mm}
    * recipe: a tested setting {rpm, feed_mm, plunge_mm, ramp_mm, doc_mm} for this tool + material (optional)
    */
   function recommend(inp) {
-    const M = MATERIALS[inp.material];
+    const M = inp.M || MATERIALS[inp.material];
     if (!M) throw new Error("Unknown material " + inp.material);
     const t0 = inp.tool;
     if (!t0 || !(t0.actual_mm > 0) || !isFinite(t0.actual_mm)) throw new Error("Tool needs a diameter");
@@ -211,7 +222,7 @@
       stick_mm: isFinite(inp.stick_mm) ? Math.max(0, inp.stick_mm) : 0, cool: inp.cool || "mist", stepover: inp.stepover,
       stock_mm: isFinite(inp.stock_mm) ? Math.max(0, inp.stock_mm) : 0,   // material thickness, when total_mm also includes depth into the spoilboard
     };
-    const face = inp.material === "spoilboard";
+    const face = !!M.surface;
     if (face) ctx.op = "surface";
     else if (!OPS[ctx.op]) throw new Error("Unknown operation " + ctx.op);
     const hasTested = !!(inp.recipe && inp.recipe.rpm > 0 && inp.recipe.feed_mm > 0 && isFinite(inp.recipe.rpm) && isFinite(inp.recipe.feed_mm));
@@ -240,7 +251,7 @@
     const D = tool.actual_mm, z = tool.flutes || 1;
     const notes = [];
     const add = (level, text) => notes.push({ level, text });
-    const face = material === "spoilboard";
+    const face = !!M.surface;
     const metal = material === "aluminum";
 
     if (face && tool.kind !== "face") add("warn", "Spoilboard surfacing is meant for the facemill. An endmill leaves ridges and takes forever.");
@@ -254,9 +265,9 @@
     if (r.feedCapped) add("info", `Feed is held to the machine's maximum (${Math.round(machine.max_feed_mm)} mm/min), so chipload fell to ${(r.fz / IN).toFixed(4)} in/tooth.`);
     if (r.rpm < machine.min_rpm - 1 || r.rpm > machine.max_rpm + 1)
       add("warn", `${Math.round(r.rpm)} rpm is outside the machine range you set (${machine.min_rpm}-${machine.max_rpm}).`);
-    else if (r.rpm < 8000 && !(face && hasTested))
+    else if (r.rpm < 8000 && isOmio(machine) && !(face && hasTested))
       add("info", "Community advice (Chief Delphi) is to avoid running the OMIO spindle below about 8,000 rpm and to prefer 12,000+ when you can.");
-    else if (r.rpm < 8000)
+    else if (r.rpm < 8000 && isOmio(machine))
       add("info", "5,000 rpm is below the 8,000+ rpm the community suggests for this spindle, but it is your tested facemill setting.");
 
     if (face) {
@@ -295,11 +306,11 @@
    * inp: {material, tool, rpm, feed, doc, ae (0 = full slot), stick_mm, machine, recipe}
    */
   function checkSettings(inp) {
-    const M = MATERIALS[inp.material];
-    if (!M || inp.material === "spoilboard") throw new Error("Check aluminum or polycarbonate cuts with an endmill");
+    const M = inp.M || MATERIALS[inp.material];
+    if (!M || M.surface) throw new Error("Check endmill cuts (not spoilboard surfacing) here");
     const machine = Object.assign({}, defaultMachine, inp.machine);
     if (!(inp.rpm > 0) || !(inp.feed > 0)) throw new Error("Enter the spindle speed and the feed");
-    const ref = recommend({ material: inp.material, tool: inp.tool, op: "slot", agg: 1, total_mm: 0, machine, recipe: inp.recipe });
+    const ref = recommend({ material: inp.material, M, tool: inp.tool, op: "slot", agg: 1, total_mm: 0, machine, recipe: inp.recipe });
     const D = ref.tool.actual_mm, z = ref.tool.flutes;
     const ae = inp.ae > 0 ? Math.min(inp.ae, D) : D;
     const aeFrac = ae / D;
@@ -321,7 +332,7 @@
     if (inp.feed > machine.max_feed_mm + 0.5) add("bad", `The feed is above the machine's maximum (${Math.round(machine.max_feed_mm)} mm/min).`);
     if (inp.rpm > machine.max_rpm + 1) add("bad", `The spindle can't reach ${Math.round(inp.rpm)} rpm (limit ${Math.round(machine.max_rpm)}).`);
     else if (inp.rpm < machine.min_rpm - 1) add("warn", `${Math.round(inp.rpm)} rpm is below the lowest speed you set for this machine (${Math.round(machine.min_rpm)}).`);
-    if (inp.rpm < 8000 && inp.rpm >= machine.min_rpm - 1) add("info", "Community advice (Chief Delphi) is to avoid running the OMIO spindle below about 8,000 rpm.");
+    if (inp.rpm < 8000 && inp.rpm >= machine.min_rpm - 1 && isOmio(machine)) add("info", "Community advice (Chief Delphi) is to avoid running the OMIO spindle below about 8,000 rpm.");
     if (doc > ref.tool.flute_len_mm * 0.95) add("bad", `The depth is deeper than the tool's ${fmtN(ref.tool.flute_len_mm)} mm flute.`);
     else if (doc > ref.doc * 1.3 && ratio > 0.75) add("warn", `That is ${Math.round((doc / ref.doc) * 100)}% of the depth we'd use for this cut. Deeper passes load the tool and the spindle.`);
     if (L.power > availW * 0.7) add("warn", `Predicted spindle load is ${Math.round((L.power / availW) * 100)}% of what is available at this rpm.`);
@@ -391,7 +402,7 @@
   }
 
   return {
-    MATERIALS, OPS, FACE, RAMP_ANGLE, HSS_FZ, IN, chipThinning, recommend, checkSettings, cutMinutes, spoilboardPlan, holePath, effectiveDiameter,
+    MATERIALS, OPS, FACE, RAMP_ANGLE, HSS_FZ, IN, chipThinning, materialFromRow, recommend, checkSettings, cutMinutes, spoilboardPlan, holePath, effectiveDiameter,
     defaultMachine,
   };
 });

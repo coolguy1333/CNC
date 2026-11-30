@@ -72,7 +72,7 @@ class SeedAndStateTest(Base):
         names = [t["name"] for t in st["tools"]]
         self.assertIn("Thrifty Bot 5 mm", names)
         self.assertIn('2.5" facemill', names)
-        self.assertNotIn("materials", st)
+        self.assertEqual([m["key"] for m in st["materials"]], ["aluminum", "polycarbonate", "spoilboard"])  # seeded table
         self.assertEqual(len(st["tools"]), 6)
         self.assertEqual(len(st["recipes"]), 12)
         self.assertEqual(len(st["maintenance"]), 6)
@@ -136,7 +136,7 @@ class CrudTest(Base):
         self.assertEqual(self.req("POST", "/api/tools", raw="[1,2]")[0], 400)
         self.assertEqual(self.req("POST", "/api/tools", base, headers={"Content-Type": "text/plain"})[0], 400)
 
-    def test_recipes_only_allow_the_three_materials(self):
+    def test_recipes_only_allow_known_materials(self):
         tid = self.tool(name="mats")
         for mat in ("steel", "mdf", "srpp", ""):
             self.assertEqual(self.req("POST", "/api/recipes", dict(tool_id=tid, material=mat, op="slot"))[0], 400, mat)
@@ -283,8 +283,10 @@ INSERT INTO settings VALUES ('seeded','1'),('seed_version','5'),('max_rpm','2000
                 tools = {r["name"]: dict(r) for r in c.execute("SELECT * FROM tools")}
                 recipes = [dict(r) for r in c.execute("SELECT * FROM recipes")]
                 tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                mats = [r["key"] for r in c.execute("SELECT key FROM materials ORDER BY id")]
                 s = server.get_settings(c)
-            self.assertNotIn("materials", tables)
+            self.assertNotIn("materials_v1", tables)    # the version-1 table is converted and dropped ...
+            self.assertEqual(mats, ["aluminum", "polycarbonate", "spoilboard"])   # ... and the new one is seeded
             self.assertIn("My custom 3 mm", tools)
             self.assertEqual(tools["Thrifty Bot 5 mm"]["notes"], "mine")          # renamed, not duplicated
             self.assertNotIn("Thrifty Bot 5 mm (undersized)", tools)

@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """Shop Toolkit for an FRC team shop: tiny stdlib-only web app (HTTP + SQLite).
 
-There is no login. Anyone who can open the page can use and edit everything.
-That is deliberate (the data is shop notes, not secrets), so the server defends
-itself instead: strict input validation, size and row caps, a per-IP write rate
-limit, same-origin checks, automatic backups and one-click restore.
+By default there is no login: anyone who can open the page can use and edit
+everything. That is deliberate (the data is shop notes, not secrets), so the server
+defends itself instead: strict input validation, size and row caps, a per-IP write
+rate limit, same-origin checks, automatic backups and one-click restore. Setting
+SHOP_WRITE_PASSWORD makes writes need a sign-in; reading stays open.
 
 Run:  DATA_DIR=./data python3 server.py     (http://localhost:8080)
 """
+import collections
 import contextlib
 import datetime
 import gzip
+import hashlib
+import hmac
 import ipaddress
 import json
 import math
 import mimetypes
 import os
 import re
+import secrets
 import signal
 import sqlite3
 import threading
@@ -32,11 +37,35 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", BASE / "data"))
 DB_FILE = "cnc.sqlite3"
 MAX_BODY = 256 * 1024            # normal writes
 MAX_IMPORT = 8 * 1024 * 1024     # backup restore
-BACKUP_KEEP = 20
+BACKUP_KEEP = 20                 # newest routine snapshots (startup, auto, manual) ...
+BACKUP_KEEP_DAILY = 7            # ... plus the newest routine snapshot of each of the last 7 days that have one
+BACKUP_KEEP_SAFETY = 5           # pre-import / pre-restore snapshots are rotated on their own: the newest 5 are kept
+SAFETY_TAGS = ("preimport", "prerestore")
+MANUAL_BACKUPS_PER_HOUR = 5
 AUTO_BACKUP_SECONDS = 6 * 3600
 RATE_CAP = 90                    # write requests per IP: burst size ...
 RATE_REFILL = 1.0                # ... and sustained requests per second
+RATE_MAX_IPS = 5000              # addresses remembered by the rate limiter; the least recently seen are dropped first
+LOGIN_CAP, LOGIN_REFILL = 10, 10 / 60   # password attempts per IP: 10, then one every 6 seconds
+MAX_ID = 2**31 - 1               # row ids and references above this are refused (SQLite would overflow far later)
+MAX_OFFSET = 10**9
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+
+def _env_flag(name, default):
+    v = os.environ.get(name, "").strip().lower()
+    if not v:
+        return default
+    return v not in ("0", "false", "no", "off")
+
+
+# X-Real-IP is believed only from a non-global (proxy) address, as before. TRUST_PROXY=0 turns that off for setups where
+# the proxy passes a client's own X-Real-IP header through unchanged.
+TRUST_PROXY = _env_flag("TRUST_PROXY", True)
+# Empty = open, as before. When set, every write needs a sign-in with this password (reading stays open).
+SHOP_WRITE_PASSWORD = os.environ.get("SHOP_WRITE_PASSWORD", "")
+AUTH_COOKIE = "shop_write"
+AUTH_MAX_AGE = 30 * 86400
 def _read_version():
     """The release version, kept in VERSION by release-please (the only place it is written)."""
     try:
@@ -53,7 +82,7 @@ SEED_VERSION = 6
 # Data model. Every table is described once; validation, SQL and the UI's
 # forms all follow from these specs.
 # --------------------------------------------------------------------------
-MATERIALS = ["aluminum", "polycarbonate", "spoilboard"]
+SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 OPS = ["slot", "pocket", "profile", "adaptive", "finish", "surface"]
 KINDS = ["flat", "ball", "bull", "face", "drill", "other"]
 IGNORED_KEYS = {"id", "updated_at"}
@@ -79,7 +108,23 @@ def r_(name, table, optional=False):
     return dict(name=name, kind="ref", default=0, table=table, optional=optional)
 
 
+def k_(name):
+    """A material's fixed key (what tested settings and the job log store), e.g. "aluminum"."""
+    return dict(name=name, kind="slug", default="")
+
+
+def m_(name, default="aluminum"):
+    """A material, by key. Checked against the materials table."""
+    return dict(name=name, kind="mat", default=default)
+
+
 ENTITIES = {
+    # Materials the feeds & speeds model knows. Seeded with the three the shop cuts; numbers match static/js/cnc.js.
+    "materials": {"cap": 50, "fields": [
+        k_("key"), s_("name", "", 1, 60), e_("kind", "cut", ["cut", "surface"]),
+        n_("sfm_carbide", 1000.0, 1, 10000), n_("sfm_hss", 300.0, 1, 10000), n_("fz", 0.02, 0.0005, 0.5),
+        n_("doc", 0.5, 0.01, 5), n_("doc_cap", 1.0, 0.05, 5), n_("plunge", 500.0, 1, 100000), n_("ramp", 0.7, 0.05, 1),
+        n_("kc", 500.0, 1, 10000), s_("notes", "", 0, 1000)]},
     "tools": {"cap": 500, "fields": [
         s_("name", "", 1, 120), s_("vendor", "", 0, 120), e_("kind", "flat", KINDS),
         n_("nominal_mm", 3.0, 0.1, 200), n_("actual_mm", 3.0, 0.1, 200), n_("flutes", 1, 1, 12, True),
@@ -87,11 +132,11 @@ ENTITIES = {
         e_("mat", "carbide", ["carbide", "hss"]), s_("coating", "", 0, 60),
         n_("feed_factor", 1.0, 0.2, 2.0), s_("notes", "", 0, 1000)]},
     "recipes": {"cap": 3000, "fields": [
-        r_("tool_id", "tools"), e_("material", "aluminum", MATERIALS), e_("op", "slot", OPS), s_("label", "", 0, 60),
+        r_("tool_id", "tools"), m_("material"), e_("op", "slot", OPS), s_("label", "", 0, 60),
         n_("rpm", 0, 0, 100000), n_("feed_mm", 0, 0, 100000), n_("plunge_mm", 0, 0, 100000), n_("ramp_mm", 0, 0, 100000),
         n_("doc_mm", 0, 0, 500), n_("woc_mm", 0, 0, 500), n_("rating", 3, 1, 5, True), s_("notes", "", 0, 1000)]},
     "joblog": {"cap": 5000, "fields": [
-        d_("date"), s_("name", "", 1, 120), s_("operator", "", 0, 60), e_("material", "aluminum", MATERIALS),
+        d_("date"), s_("name", "", 1, 120), s_("operator", "", 0, 60), m_("material"),
         r_("tool_id", "tools", True), n_("thickness_mm", 0, 0, 500), n_("rpm", 0, 0, 100000), n_("feed_mm", 0, 0, 100000),
         n_("doc_mm", 0, 0, 500), n_("minutes", 0, 0, 100000), e_("result", "ok", ["great", "ok", "bad"]), s_("notes", "", 0, 1000)]},
     "inventory": {"cap": 3000, "fields": [
@@ -103,7 +148,7 @@ ENTITIES = {
 }
 
 SETTINGS_DEFAULTS = {
-    "units": "in", "min_rpm": 5000.0, "max_rpm": 24000.0, "max_feed_mm": 4000.0, "spindle_w": 2200.0,
+    "units": "in", "machine_pack": "omio-x8", "frc_pages": True, "min_rpm": 5000.0, "max_rpm": 24000.0, "max_feed_mm": 4000.0, "spindle_w": 2200.0,
     "defl_limit_mm": 0.02, "table_x_mm": 565.0, "table_y_mm": 770.0, "z_travel_mm": 85.0, "weight_limit_lb": 115.0,
 }
 SETTINGS_LIMITS = {
@@ -111,7 +156,8 @@ SETTINGS_LIMITS = {
     "defl_limit_mm": (0.001, 1), "table_x_mm": (50, 5000), "table_y_mm": (50, 5000), "z_travel_mm": (5, 1000),
     "weight_limit_lb": (1, 1000),
 }
-HIDDEN_SETTINGS = ("schema", "seed_version", "rev")
+SETTINGS_BOOLS = ("frc_pages",)
+HIDDEN_SETTINGS = ("schema", "seed_version", "rev", "materials_seeded")
 
 # --------------------------------------------------------------------------
 # Built-in data: the team's tool library and tested settings (from the Fusion
@@ -153,6 +199,14 @@ SEED_RECIPES = [
     ('2.5" facemill', "spoilboard", "surface", "Default preset", 5000, 762, 338.7, 338.7, 0, 0,
      _LIB + " 0.0015\"/tooth, 4 flutes (30 in/min)."),
 ]
+SEED_MATERIALS = [
+    dict(key="aluminum", name="Aluminum", kind="cut", sfm_carbide=1150.0, sfm_hss=280.0, fz=0.01565, doc=1.5875 / 4.6,
+         doc_cap=1.0, plunge=508.0, ramp=0.66, kc=700.0, notes="6061. Calibrated to the team's tested cuts."),
+    dict(key="polycarbonate", name="Polycarbonate", kind="cut", sfm_carbide=1300.0, sfm_hss=600.0, fz=0.0357,
+         doc=3.175 / 4.6, doc_cap=1.5, plunge=1016.0, ramp=0.75, kc=150.0, notes="Calibrated to the team's tested cuts."),
+    dict(key="spoilboard", name="Spoilboard", kind="surface", kc=50.0,
+         notes="MDF spoilboard, surfaced with a facemill (the facemill model is used; the endmill numbers don't apply)."),
+]
 SEED_MAINTENANCE = [
     ("Vacuum chips off the table, rails and covers", 7, "After each session is even better."),
     ("Check spindle cooling (water level, pump running, hoses)", 30, "Check before every long job too."),
@@ -161,6 +215,27 @@ SEED_MAINTENANCE = [
     ("Resurface the spoilboard", 90, "Sooner if cuts stop going through cleanly or the board is deeply grooved."),
     ("Test the E-stop and check cables, couplers and set screws", 90, ""),
 ]
+# The same routine without OMIO-specific wording, for the "none" machine pack.
+GENERIC_MAINTENANCE = [
+    ("Vacuum chips off the table, rails and covers", 7, "After each session is even better."),
+    ("Check spindle cooling (water level, pump running, hoses)", 30, "Skip this if the spindle is air-cooled."),
+    ("Clean the collets and collet nut, check for wear or rust", 30, ""),
+    ("Wipe and lubricate linear rails and ball screws", 30, "Use what your machine's manual says; adjust the interval to how much you run it."),
+    ("Resurface the spoilboard", 90, "Sooner if cuts stop going through cleanly or the board is deeply grooved."),
+    ("Test the E-stop and check cables, couplers and set screws", 90, ""),
+]
+
+# A machine pack is the machine-specific starter data: seeded tools and tested settings, maintenance wording and the
+# default machine name. The front end also uses it for machine-specific advice and the machine's guide.
+MACHINE_PACKS = {
+    "omio-x8": {"label": "OMIO X8 (WCP)", "machine": "OMIO X8", "tools": SEED_TOOLS, "recipes": SEED_RECIPES,
+                "maintenance": SEED_MAINTENANCE},
+    "none": {"label": "None (generic CNC router)", "machine": "", "tools": [], "recipes": [], "maintenance": GENERIC_MAINTENANCE},
+}
+_pack_env = os.environ.get("MACHINE_PACK", "").strip().lower()
+DEFAULT_PACK = _pack_env if _pack_env in MACHINE_PACKS else "omio-x8"
+SETTINGS_DEFAULTS["machine_pack"] = DEFAULT_PACK   # the starting value; the Settings page can change it
+SETTINGS_CHOICES = {"units": ("mm", "in"), "machine_pack": tuple(MACHINE_PACKS)}
 
 # --------------------------------------------------------------------------
 # Database
@@ -195,11 +270,12 @@ def connect():
 
 
 def sql_type(kind):
-    return {"str": "TEXT", "enum": "TEXT", "date": "TEXT", "int": "INTEGER", "ref": "INTEGER", "float": "REAL"}[kind]
+    return {"str": "TEXT", "enum": "TEXT", "date": "TEXT", "slug": "TEXT", "mat": "TEXT", "int": "INTEGER", "ref": "INTEGER",
+            "float": "REAL"}[kind]
 
 
 def sql_default(f):
-    if f["kind"] in ("str", "enum", "date"):
+    if f["kind"] in ("str", "enum", "date", "slug", "mat"):
         return "'" + str(f["default"]).replace("'", "''") + "'"
     return repr(f["default"])
 
@@ -214,6 +290,7 @@ def create_tables(con):
             if f["name"] not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {f['name']} {sql_type(f['kind'])} NOT NULL DEFAULT {sql_default(f)}")
     con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS materials_key ON materials(key)")
 
 
 def set_setting(con, key, value):
@@ -242,16 +319,25 @@ def material_key(name):
     return None
 
 
+def set_aside_v1_materials(con):
+    """Version 1 had its own `materials` table (no `key` column). Rename it before the new one is created."""
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='materials'").fetchone():
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(materials)")}
+        if "key" not in cols:
+            con.execute("DROP TABLE IF EXISTS materials_v1")
+            con.execute("ALTER TABLE materials RENAME TO materials_v1")
+
+
 def migrate_v1(con):
     """Version 1 kept materials in a table and recipes pointed at them. Convert in place."""
     cols = {r["name"] for r in con.execute("PRAGMA table_info(recipes)")}
     if "material_id" not in cols:
         return
-    names = {r["id"]: r["name"] for r in con.execute("SELECT id,name FROM materials")} if \
-        con.execute("SELECT 1 FROM sqlite_master WHERE name='materials'").fetchone() else {}
+    names = {r["id"]: r["name"] for r in con.execute("SELECT id,name FROM materials_v1")} if \
+        con.execute("SELECT 1 FROM sqlite_master WHERE name='materials_v1'").fetchone() else {}
     old = [dict(r) for r in con.execute("SELECT * FROM recipes ORDER BY id")]
     con.execute("DROP TABLE recipes")
-    con.execute("DROP TABLE IF EXISTS materials")
+    con.execute("DROP TABLE IF EXISTS materials_v1")
     create_tables(con)
     for r in old:
         mat = material_key(names.get(r.get("material_id"), ""))
@@ -267,12 +353,28 @@ def migrate_v1(con):
                 pass
 
 
-def seed_defaults(con):
-    """Add the built-in tools/settings/tasks that are missing. Never overwrites anything the team edited."""
-    for t in SEED_TOOLS:
+def current_pack(con):
+    return get_settings(con)["machine_pack"]
+
+
+def seed_materials(con):
+    """The three materials the shop cuts, added once (a material the team deletes later stays deleted)."""
+    if get_raw_setting(con, "materials_seeded") is None:
+        for m in SEED_MATERIALS:
+            if not con.execute("SELECT 1 FROM materials WHERE key=?", (m["key"],)).fetchone():
+                insert(con, "materials", clean("materials", m))
+        set_setting(con, "materials_seeded", 1)
+
+
+def seed_defaults(con, pack=None):
+    """Add the machine pack's built-in tools and tested settings that are missing. Never overwrites anything the team edited."""
+    spec = MACHINE_PACKS[pack or current_pack(con)]
+    for t in spec["tools"]:
         if not con.execute("SELECT 1 FROM tools WHERE name=?", (t["name"],)).fetchone():
             insert(con, "tools", clean("tools", t))
-    for tname, mat, op, label, rpm, feed, plunge, ramp, doc, woc, notes in SEED_RECIPES:
+    for tname, mat, op, label, rpm, feed, plunge, ramp, doc, woc, notes in spec["recipes"]:
+        if not con.execute("SELECT 1 FROM materials WHERE key=?", (mat,)).fetchone():
+            continue
         tool = con.execute("SELECT id FROM tools WHERE name LIKE ? ORDER BY id LIMIT 1", (tname + "%",)).fetchone()
         if not tool:
             continue
@@ -301,17 +403,20 @@ def init_db(backup=True):
         if existed and backup and time.time() - newest_backup_time() > 3600:
             backup_db("startup")
         with connect() as con:
+            set_aside_v1_materials(con)
             create_tables(con)
             migrate_v1(con)
+            seed_materials(con)
             if get_raw_setting(con, "rev") is None:
                 set_setting(con, "rev", 0)
             if int(get_raw_setting(con, "seed_version", "0")) < SEED_VERSION:
+                pack = MACHINE_PACKS[current_pack(con)]
                 upgrade_seed(con)
                 seed_defaults(con)
                 if con.execute("SELECT COUNT(*) c FROM maintenance").fetchone()["c"] == 0:   # new installs and upgrades from version 1
-                    for task, days, notes in SEED_MAINTENANCE:
+                    for task, days, notes in pack["maintenance"]:
                         insert(con, "maintenance", clean("maintenance", dict(
-                            task=task, interval_days=days, notes=notes)))
+                            task=task, machine=pack["machine"], interval_days=days, notes=notes)))
                 set_setting(con, "seed_version", SEED_VERSION)
             set_setting(con, "schema", SCHEMA_VERSION)
             touch(con)
@@ -345,11 +450,38 @@ def backup_db(reason="auto"):
         t.close()
         s.close()
     _last_backup[0] = time.time()
-    files = sorted((f for f in d.iterdir() if BACKUP_RE.match(f.name)), key=lambda f: f.name)
-    for old in files[:-BACKUP_KEEP]:
-        with contextlib.suppress(OSError):
-            old.unlink()
+    rotate_backups()
     return name
+
+
+def backup_tag(name):
+    return name[:-len(".sqlite3")].rsplit("-", 1)[1]
+
+
+def rotate_backups():
+    """Keep the newest BACKUP_KEEP routine snapshots plus one per day for the last BACKUP_KEEP_DAILY days, and the newest
+    BACKUP_KEEP_SAFETY pre-import/pre-restore snapshots on their own, so a burst of routine backups can't push them out."""
+    d = backup_dir()
+    files = sorted((f for f in d.iterdir() if BACKUP_RE.match(f.name)), key=lambda f: f.name)
+    safety = [f for f in files if backup_tag(f.name) in SAFETY_TAGS]
+    routine = [f for f in files if backup_tag(f.name) not in SAFETY_TAGS]
+    keep = set(safety[-BACKUP_KEEP_SAFETY:]) | set(routine[-BACKUP_KEEP:])
+    days = {}
+    for f in routine:   # oldest first, so each day ends up holding its newest snapshot
+        days[f.name[5:13]] = f
+    keep |= {days[k] for k in sorted(days)[-BACKUP_KEEP_DAILY:]}
+    for f in files:
+        if f not in keep:
+            with contextlib.suppress(OSError):
+                f.unlink()
+
+
+def manual_backups_last_hour():
+    d = backup_dir()
+    if not d.is_dir():
+        return 0
+    cutoff = time.strftime("%Y%m%d-%H%M%S", time.gmtime(time.time() - 3600))
+    return sum(1 for f in d.iterdir() if BACKUP_RE.match(f.name) and backup_tag(f.name) == "manual" and f.name[5:20] >= cutoff)
 
 
 def newest_backup_time():
@@ -415,6 +547,10 @@ def coerce(f, v):
         if not (f["lo"] <= len(v) <= f["hi"]):
             raise ValidationError(f"{name}: length must be {f['lo']}-{f['hi']}")
         return v
+    if kind in ("slug", "mat"):
+        if not isinstance(v, str) or not SLUG_RE.fullmatch(v):
+            raise ValidationError(f"{name}: use 1-40 lowercase letters, digits and dashes" if kind == "slug" else f"{name}: unknown material")
+        return v
     if kind == "enum":
         if v not in f["options"]:
             raise ValidationError(f"{name}: must be one of {', '.join(f['options'])}")
@@ -439,7 +575,7 @@ def coerce(f, v):
     except (TypeError, ValueError, OverflowError):
         raise ValidationError(f"{name}: must be a {'whole ' if kind in ('int', 'ref') else ''}number")
     if kind == "ref":
-        if x < (0 if f["optional"] else 1):
+        if x < (0 if f["optional"] else 1) or x > MAX_ID:
             raise ValidationError(f"{name}: pick one")
         return x
     if not math.isfinite(x) or not (f["lo"] <= x <= f["hi"]):
@@ -481,6 +617,13 @@ def clean_settings(data, base=None):
         if k == "units":
             if v not in ("mm", "in"):
                 raise ValidationError("units: must be mm or in")
+        elif k in SETTINGS_CHOICES:
+            if v not in SETTINGS_CHOICES[k]:
+                raise ValidationError(f"{k}: must be one of {', '.join(SETTINGS_CHOICES[k])}")
+        elif k in SETTINGS_BOOLS:
+            if v not in (True, False, 0, 1):   # JSON true/false (0/1 tolerated)
+                raise ValidationError(f"{k}: must be true or false")
+            v = bool(v)
         else:
             if isinstance(v, bool):
                 raise ValidationError(f"{k}: must be a number")
@@ -515,9 +658,15 @@ def rows(con, table, limit=None, offset=0):
 def get_settings(con):
     s = dict(SETTINGS_DEFAULTS)
     for r in con.execute("SELECT key,value FROM settings"):
-        if r["key"] in s:
+        k, v = r["key"], r["value"]
+        if k in SETTINGS_CHOICES:
+            if v in SETTINGS_CHOICES[k]:
+                s[k] = v
+        elif k in SETTINGS_BOOLS:
+            s[k] = v in ("1", "True", "true")
+        elif k in s:
             try:
-                s[r["key"]] = r["value"] if r["key"] == "units" else float(r["value"])
+                s[k] = float(v)
             except ValueError:
                 pass
     return s
@@ -529,7 +678,13 @@ def snapshot(con, tables=None):
     return data
 
 
+def material_exists(con, key):
+    return bool(con.execute("SELECT 1 FROM materials WHERE key=?", (key,)).fetchone())
+
+
 def check_refs(con, table, row):
+    if table in ("recipes", "joblog") and not material_exists(con, row["material"]):
+        raise ValidationError("material: unknown material")
     if table == "recipes" and not con.execute("SELECT 1 FROM tools WHERE id=?", (row["tool_id"],)).fetchone():
         raise ValidationError("tool_id: unknown tool")
     if table == "joblog" and row["tool_id"] and not con.execute("SELECT 1 FROM tools WHERE id=?", (row["tool_id"],)).fetchone():
@@ -547,10 +702,17 @@ def import_all(con, data):
     if not isinstance(data, dict):
         raise ValidationError("Expected a backup object")
     names = {}
-    if isinstance(data.get("materials"), list):
-        names = {m.get("id"): m.get("name", "") for m in data["materials"] if isinstance(m, dict)}
+    raw_mats = data.get("materials")
+    # Files from this version carry the materials table (objects with a "key"). Version-1 files carried {id, name}
+    # materials that recipes pointed at; files from 2.0 carry none. Without a materials table the current one is kept.
+    file_has_materials = isinstance(raw_mats, list) and bool(raw_mats) and all(isinstance(m, dict) and "key" in m for m in raw_mats)
+    if isinstance(raw_mats, list) and not file_has_materials:
+        names = {m.get("id"): m.get("name", "") for m in raw_mats if isinstance(m, dict)}
     parsed = {}
     for table, spec in ENTITIES.items():
+        if table == "materials" and not file_has_materials:
+            parsed[table] = None
+            continue
         raw = data.get(table, [])
         if not isinstance(raw, list):
             raise ValidationError(f"{table}: expected a list")
@@ -567,24 +729,35 @@ def import_all(con, data):
                     continue
                 item["material"] = mat
             rid = item.get("id")
-            if (rid is None and table == "tools") or (rid is not None and (
-                    not isinstance(rid, int) or isinstance(rid, bool) or rid < 1 or rid in seen)):
+            if (rid is None and table in ("tools", "materials")) or (rid is not None and (
+                    not isinstance(rid, int) or isinstance(rid, bool) or rid < 1 or rid > MAX_ID or rid in seen)):
                 raise ValidationError(f"{table}: bad, missing or duplicate id")
             seen.add(rid)
             out.append((rid, clean(table, item)))
         parsed[table] = out
     tool_ids = {rid for rid, _ in parsed["tools"] if rid}
+    if parsed["materials"] is None:
+        mat_keys = {r["key"] for r in con.execute("SELECT key FROM materials")}
+    else:
+        mat_keys = [row["key"] for _, row in parsed["materials"]]
+        if len(set(mat_keys)) != len(mat_keys):
+            raise ValidationError("materials: duplicate key")
+        mat_keys = set(mat_keys)
     for table in ("recipes", "joblog"):
         for _, row in parsed[table]:
             if row["tool_id"] and row["tool_id"] not in tool_ids:
                 raise ValidationError(f"{table}: refers to a tool that is not in the file")
+            if row["material"] not in mat_keys:
+                raise ValidationError(f"{table}: refers to a material ({row['material']}) that is not in the file or this shop")
     settings = clean_settings(data["settings"]) if isinstance(data.get("settings"), dict) else None
     backup_db("preimport")
     for table in ENTITIES:
+        if parsed[table] is None:
+            continue
         con.execute(f"DELETE FROM {table}")
         con.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
-    for table in ENTITIES:  # tools first so references resolve
-        for rid, row in parsed[table]:
+    for table in ENTITIES:  # materials and tools first so references resolve
+        for rid, row in parsed[table] or []:
             insert(con, table, row, rid)
     if settings:
         for k, v in settings.items():
@@ -595,22 +768,76 @@ def import_all(con, data):
 # --------------------------------------------------------------------------
 # Rate limit (per IP, writes only)
 # --------------------------------------------------------------------------
-_rate = {}
+_rate = collections.OrderedDict()
+_login_rate = collections.OrderedDict()
 _rate_lock = threading.Lock()
 
 
-def allow_write(ip):
+def _take(bucket, ip, cap, refill):
+    """Token bucket per address. When too many addresses are tracked, the least recently seen are forgotten (not all)."""
     now = time.time()
     with _rate_lock:
-        if len(_rate) > 5000:
-            _rate.clear()
-        tokens, last = _rate.get(ip, (RATE_CAP, now))
-        tokens = min(RATE_CAP, tokens + (now - last) * RATE_REFILL)
-        if tokens < 1:
-            _rate[ip] = (tokens, now)
-            return False
-        _rate[ip] = (tokens - 1, now)
-        return True
+        tokens, last = bucket.pop(ip, (cap, now))
+        tokens = min(cap, tokens + (now - last) * refill)
+        ok = tokens >= 1
+        bucket[ip] = (tokens - 1 if ok else tokens, now)   # re-inserted at the end: most recently seen
+        while len(bucket) > RATE_MAX_IPS:
+            bucket.popitem(last=False)
+        return ok
+
+
+def allow_write(ip):
+    return _take(_rate, ip, RATE_CAP, RATE_REFILL)
+
+
+def allow_login(ip):
+    return _take(_login_rate, ip, LOGIN_CAP, LOGIN_REFILL)
+
+
+# --------------------------------------------------------------------------
+# Optional write password (SHOP_WRITE_PASSWORD)
+# --------------------------------------------------------------------------
+_secret_cache = {}
+
+
+def auth_secret():
+    """Random per-install key kept in DATA_DIR, so sign-in cookies can't be forged and a new data folder signs everyone out."""
+    path = DATA_DIR / ".auth-secret"
+    key = _secret_cache.get(path)
+    if key:
+        return key
+    with _db_lock:
+        try:
+            key = bytes.fromhex(path.read_text().strip())
+        except (OSError, ValueError):
+            key = b""
+        if len(key) < 32:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            key = secrets.token_bytes(32)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(key.hex())
+    _secret_cache[path] = key
+    return key
+
+
+def auth_token(password=None):
+    """Cookie value for a signed-in browser. It depends on the password, so changing the password signs everyone out."""
+    pw = SHOP_WRITE_PASSWORD if password is None else password
+    return hmac.new(auth_secret(), b"write|" + hashlib.sha256(pw.encode()).digest(), hashlib.sha256).hexdigest()
+
+
+def password_ok(given):
+    return bool(SHOP_WRITE_PASSWORD) and isinstance(given, str) and hmac.compare_digest(
+        hashlib.sha256(given.encode()).digest(), hashlib.sha256(SHOP_WRITE_PASSWORD.encode()).digest())
+
+
+def startup_warnings():
+    out = []
+    if not ALLOWED_HOSTS:
+        out.append("ALLOWED_HOSTS is empty, so requests for any host name are answered. Set it to the address people use "
+                   "(for example ALLOWED_HOSTS=shop.example.org) to block DNS-rebinding tricks.")
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -623,8 +850,8 @@ def client_ip(peer, forwarded):
     """The address to rate-limit. X-Real-IP is believed only when the connection comes from a private/loopback address
     (a reverse proxy), so a direct client can't dodge the limit by inventing the header."""
     try:
-        if forwarded and not ipaddress.ip_address(peer).is_global:   # loopback, private, link-local, CGNAT: a proxy on our own network
-            return str(ipaddress.ip_address(forwarded.strip()))
+        if TRUST_PROXY and forwarded and not ipaddress.ip_address(peer).is_global:   # loopback, private, link-local, CGNAT: a proxy on our own network
+            return str(ipaddress.ip_address(forwarded.strip()[:64]))
     except ValueError:
         pass
     return peer
@@ -655,6 +882,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def https(self):
         return self.headers.get("X-Forwarded-Proto") == "https"
+
+    def cookie(self, name):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return None
+
+    def authed(self):
+        """True when writes are open (no SHOP_WRITE_PASSWORD) or this browser signed in with the current password."""
+        if not SHOP_WRITE_PASSWORD:
+            return True
+        c = self.cookie(AUTH_COOKIE)
+        return bool(c) and hmac.compare_digest(c, auth_token())
+
+    def auth_cookie(self, value, max_age):
+        secure = "; Secure" if self.https() else ""
+        return f"{AUTH_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def send(self, code, body=b"", ctype="application/json", extra=None, gz=None):
         if isinstance(body, (dict, list)):
@@ -804,6 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                 state["joblog_count"] = con.execute("SELECT COUNT(*) c FROM joblog").fetchone()["c"]
                 state["rev"] = int(get_raw_setting(con, "rev", "0"))
             state["version"] = APP_VERSION
+            state["auth"] = {"required": bool(SHOP_WRITE_PASSWORD), "signed_in": bool(SHOP_WRITE_PASSWORD) and self.authed()}
             return self.send(200, state)
         if path == "/api/export":
             with _db_lock, connect() as con:
@@ -817,8 +1063,8 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(url.query)
             try:
                 limit = min(int(q.get("limit", ["5000"])[0]), 5000)
-                offset = max(int(q.get("offset", ["0"])[0]), 0)
-            except ValueError:
+                offset = min(max(int(q.get("offset", ["0"])[0]), 0), MAX_OFFSET)
+            except (ValueError, OverflowError):
                 return self.err(400, "Bad limit/offset")
             with _db_lock, connect() as con:
                 return self.send(200, rows(con, m.group(1), max(limit, 0), offset))
@@ -857,6 +1103,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(403, "Cross-origin request blocked")
         if not allow_write(self.ip()):
             return self.err(429, "Too many changes too quickly. Wait a few seconds.", extra={"Retry-After": "5"})
+        if path_only == "/api/login" and method == "POST":
+            return self.login()
+        if path_only == "/api/logout" and method == "POST":
+            return self.send(200, {"ok": True}, extra={"Set-Cookie": self.auth_cookie("", 0)})
+        if not self.authed():
+            return self.err(401, "Changes need the shop password. Sign in on the Settings & Backups page.")
         path = path_only.strip("/").split("/")
         try:
             if path[:1] != ["api"] or len(path) < 2:
@@ -868,6 +1120,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(400, str(e))
         except sqlite3.IntegrityError as e:
             return self.err(409, str(e))
+
+    def login(self):
+        if not SHOP_WRITE_PASSWORD:
+            return self.send(200, {"ok": True, "required": False})
+        if not allow_login(self.ip()):
+            return self.err(429, "Too many password attempts. Wait a minute and try again.", extra={"Retry-After": "60"})
+        try:
+            body = self.json_body()
+        except ValidationError as e:
+            return self.err(400, str(e))
+        if not password_ok(body.get("password") if isinstance(body, dict) else None):
+            return self.err(403, "That password is not right.")
+        return self.send(200, {"ok": True, "required": True}, extra={"Set-Cookie": self.auth_cookie(auth_token(), AUTH_MAX_AGE)})
 
     def api_write(self, method, head, rest):
         if head == "settings" and method == "PUT" and not rest:
@@ -894,6 +1159,9 @@ class Handler(BaseHTTPRequestHandler):
             return 200, {"ok": True}
         if head == "backups" and method == "POST" and not rest:
             with _db_lock:
+                if manual_backups_last_hour() >= MANUAL_BACKUPS_PER_HOUR:
+                    return 429, {"error": f"That's {MANUAL_BACKUPS_PER_HOUR} manual backups in the last hour. Automatic backups "
+                                          "keep running; try again later."}
                 return 201, {"name": backup_db("manual")}
         if head in ENTITIES:
             return self.entity(method, head, rest)
@@ -910,24 +1178,34 @@ class Handler(BaseHTTPRequestHandler):
                 check_cap(con, table, len(items))
                 ids = []
                 for item in items:
+                    if table == "maintenance" and isinstance(item, dict) and "machine" not in item:
+                        item = dict(item, machine=MACHINE_PACKS[current_pack(con)]["machine"])
                     row = clean(table, item)
                     check_refs(con, table, row)
                     ids.append(insert(con, table, row))
                 touch(con)
                 return 201, ({"ids": ids} if isinstance(data, list) else {"id": ids[0]})
-            if len(rest) == 1 and rest[0].isdigit() and len(rest[0]) < 12:
+            if len(rest) == 1 and re.fullmatch(r"[0-9]{1,11}", rest[0]):   # ASCII digits only (str.isdigit() accepts "²")
                 rid = int(rest[0])
-                cur = con.execute(f"SELECT * FROM {table} WHERE id=?", (rid,)).fetchone()
+                cur = con.execute(f"SELECT * FROM {table} WHERE id=?", (rid,)).fetchone() if rid <= MAX_ID else None
                 if not cur:
                     return 404, {"error": "Not found"}
                 if method in ("PUT", "PATCH"):
                     row = clean(table, self.json_body(), dict(cur))
+                    if table == "materials" and row["key"] != cur["key"]:
+                        raise ValidationError("key: can't be changed (records refer to it). Add a new material instead.")
                     check_refs(con, table, row)
                     sets = ",".join(f"{c}=?" for c in row)
                     con.execute(f"UPDATE {table} SET {sets},updated_at=? WHERE id=?", list(row.values()) + [time.time(), rid])
                     touch(con)
                     return 200, {"id": rid}
                 if method == "DELETE":
+                    if table == "materials":
+                        used = sum(con.execute(f"SELECT COUNT(*) c FROM {t} WHERE material=?", (cur["key"],)).fetchone()["c"]
+                                   for t in ("recipes", "joblog"))
+                        if used:
+                            raise ValidationError(f"{cur['name']} is used by {used} tested setting(s) or job log entries. "
+                                                  "Change or delete those first.")
                     removed = 0
                     if table == "tools":  # saved settings for a deleted tool make no sense; old log entries just forget it
                         removed = con.execute("DELETE FROM recipes WHERE tool_id=?", (rid,)).rowcount
@@ -973,6 +1251,8 @@ def main():
     port = int(os.environ.get("PORT", "8080"))
     srv = make_server(host, port)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown).start())
+    for w in startup_warnings():
+        print("WARNING: " + w, flush=True)
     print(f"Shop Toolkit listening on {host}:{port}, data in {DATA_DIR}", flush=True)
     try:
         srv.serve_forever()

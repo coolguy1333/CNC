@@ -4,7 +4,14 @@
   const { html, $, $$, U, fmt, group, tile, tiles, note, table, kvTable, openForm, copyText, store, toast } = App;
   const IN = 25.4;
 
-  const MAT_LABEL = { aluminum: "Aluminum", polycarbonate: "Polycarbonate", spoilboard: "Spoilboard" };
+  // Materials come from the shop's materials table (seeded with aluminum, polycarbonate and the spoilboard).
+  const surf = key => App.isSurface(key);
+  /** A remembered material that has since been deleted falls back to the first one that fits. */
+  function normalizeMaterial(v, which) {
+    const opts = App.matOptions(which);
+    if (!opts.some(([k]) => k === v.material)) v.material = (opts.find(([k]) => k === "aluminum") || opts[0] || ["aluminum"])[0];
+  }
+  const surfaceKey = () => (App.matOptions("surface").find(([k]) => k === "spoilboard") || App.matOptions("surface")[0] || ["spoilboard"])[0];
   const COOL = [["mist", "Mist or flood, plus air"], ["air", "Air blast only"], ["none", "None"]];
   const THICK = [[1.5875, '1/16"'], [3.175, '1/8"'], [4.7625, '3/16"'], [6.35, '1/4"'], [9.525, '3/8"'], [12.7, '1/2"']];
   const toolSort = (a, b) => a.nominal_mm - b.nominal_mm || a.name.localeCompare(b.name);
@@ -43,25 +50,25 @@
   // ================================================================== Feeds & Speeds
   // The page asks for the material and the endmill. Everything under "More options" has a sensible default.
   const cncFields = [
-    { id: "material", label: "What are you cutting?", type: "seg", wide: true, def: "aluminum", options: [["aluminum", "Aluminum"], ["polycarbonate", "Polycarbonate"], ["spoilboard", "Spoilboard"]] },
-    { id: "toolId", label: v => (v.material === "spoilboard" ? "Facemill" : "Endmill"), type: "select", wide: true, number: true, def: -1,
-      options: v => [...toolList(v.material === "spoilboard").map(t => [t.id, toolLabel(t)]), [0, "Other size…"]] },
+    { id: "material", label: "What are you cutting?", type: "seg", wide: true, def: "aluminum", options: () => App.matOptions() },
+    { id: "toolId", label: v => (surf(v.material) ? "Facemill" : "Endmill"), type: "select", wide: true, number: true, def: -1,
+      options: v => [...toolList(surf(v.material)).map(t => [t.id, toolLabel(t)]), [0, "Other size…"]] },
     { id: "cDia", label: "Cutting diameter", type: "len", def: 6.35, show: v => !v.toolId, hint: "Measure it with calipers. Cheap tools often cut a bit under their label." },
     { id: "cFlutes", label: "Flutes", type: "int", def: 1, show: v => !v.toolId, min: 1, max: 12, dp: 0 },
     { id: "cFlute", label: "Flute (cutting) length", type: "len", def: 19, show: v => !v.toolId },
     { id: "cMat", label: "Tool material", type: "select", def: "carbide", show: v => !v.toolId, options: [["carbide", "Carbide"], ["hss", "HSS"]] },
-    { id: "depth", label: "Depth to remove", type: "len", def: 0.5, show: v => v.material === "spoilboard",
+    { id: "depth", label: "Depth to remove", type: "len", def: 0.5, show: v => surf(v.material),
       hint: "How much spoilboard to skim off. 0.5 mm (0.020 in) is plenty for a flatten." },
-    { id: "op", adv: true, label: "Operation", type: "select", wide: true, def: "slot", show: v => v.material !== "spoilboard",
+    { id: "op", adv: true, label: "Operation", type: "select", wide: true, def: "slot", show: v => !surf(v.material),
       options: () => Object.entries(Cnc.OPS).map(([k, o]) => [k, o.label]) },
-    { id: "thkPreset", adv: true, label: "Material thickness", type: "select", wide: true, def: "3.175", show: v => v.material !== "spoilboard",
+    { id: "thkPreset", adv: true, label: "Material thickness", type: "select", wide: true, def: "3.175", show: v => !surf(v.material),
       options: () => [...THICK.map(([mm, l]) => [String(mm), `${l} (${fmt(mm, 2)} mm)`]), ["custom", "Other…"]] },
-    { id: "thk", adv: true, label: "Thickness / depth to cut", type: "len", wide: true, def: 3.175, show: v => v.material !== "spoilboard" && v.thkPreset === "custom" },
-    { id: "through", adv: true, type: "check", label: "Through-cut", checkLabel: "Also cut a little into the spoilboard (so it goes all the way through)", def: false, show: v => v.material !== "spoilboard" },
-    { id: "extra", adv: true, label: "Extra depth into spoilboard", type: "len", def: 0.2, show: v => v.material !== "spoilboard" && v.through },
-    { id: "cool", adv: true, label: "Cooling", type: "select", wide: true, def: "mist", options: COOL, show: v => v.material !== "spoilboard" },
+    { id: "thk", adv: true, label: "Thickness / depth to cut", type: "len", wide: true, def: 3.175, show: v => !surf(v.material) && v.thkPreset === "custom" },
+    { id: "through", adv: true, type: "check", label: "Through-cut", checkLabel: "Also cut a little into the spoilboard (so it goes all the way through)", def: false, show: v => !surf(v.material) },
+    { id: "extra", adv: true, label: "Extra depth into spoilboard", type: "len", def: 0.2, show: v => !surf(v.material) && v.through },
+    { id: "cool", adv: true, label: "Cooling", type: "select", wide: true, def: "mist", options: COOL, show: v => !surf(v.material) },
     { id: "agg", adv: true, label: "How hard to push", type: "seg", number: true, def: 1, options: [[0.8, "Careful"], [1, "Normal"], [1.15, "Push"]] },
-    { id: "stick", adv: true, label: "Stick-out (0 = automatic)", type: "len", def: 0, show: v => v.material !== "spoilboard", hint: "How far the tool sticks out of the collet. Shorter is stiffer." },
+    { id: "stick", adv: true, label: "Stick-out (0 = automatic)", type: "len", def: 0, show: v => !surf(v.material), hint: "How far the tool sticks out of the collet. Shorter is stiffer." },
     { id: "cutLen", adv: true, label: "Toolpath length (for a time estimate)", type: "len", def: 0, hint: "Total length the cutter travels per pass (CAM shows it). 0 = skip." },
   ];
 
@@ -69,7 +76,8 @@
     id: "cnc", title: "Feeds & Speeds", keywords: "router omio endmill rpm feed aluminum polycarbonate spoilboard facemill chipload",
     render(root) {
       const vals = App.pageVals("cnc", cncFields);
-      normalizeTool(vals, vals.material === "spoilboard");
+      normalizeMaterial(vals);
+      normalizeTool(vals, surf(vals.material));
 
       root.innerHTML = html`
         <h1>Feeds &amp; Speeds</h1>
@@ -83,7 +91,7 @@
       const onChange = (id, redraw) => {
         if (id === "material") {
           vals.toolId = -1;
-          normalizeTool(vals, vals.material === "spoilboard");
+          normalizeTool(vals, surf(vals.material));
           vals.cool = vals.material === "aluminum" ? "mist" : "air";
           redraw();
         } else if (id === "thkPreset" && vals.thkPreset !== "custom") {
@@ -95,7 +103,7 @@
 
       function update() {
         App.persist("cnc", vals);
-        const face = vals.material === "spoilboard";
+        const face = surf(vals.material);
         tool = chosenTool(vals, face);
         const out = $("#out", root);
         const chk = App.checkVals(cncFields, vals);
@@ -114,7 +122,7 @@
         let recipe = tested.find(r => r.id === vals.preset) || tested[0] || null;
         let res;
         try {
-          res = Cnc.recommend({ material: vals.material, tool, op: face ? "surface" : vals.op, total_mm: total, stock_mm: face ? 0 : thicknessMm, stick_mm: vals.stick || 0, cool: vals.cool,
+          res = Cnc.recommend({ material: vals.material, M: App.matSpec(vals.material), tool, op: face ? "surface" : vals.op, total_mm: total, stock_mm: face ? 0 : thicknessMm, stick_mm: vals.stick || 0, cool: vals.cool,
             agg: vals.agg || 1, machine: App.machine(), recipe, stepover: 0.7 });
         } catch (e) { out.innerHTML = html`<h2>Recommended settings</h2>${note("bad", e.message)}`.s; return; }
         renderResult(out, res, tool, tested, recipe, total, thicknessMm, face);
@@ -123,7 +131,7 @@
       function camText(res, tool, total) {
         const f = (kind, mm) => U.both(kind, mm).join(" = ");
         const lines = [
-          `Material: ${MAT_LABEL[res.material]}`,
+          `Material: ${App.matLabel(res.material)}`,
           `Tool: ${tool.name}, ${tool.flutes} flute${tool.flutes > 1 ? "s" : ""}, CAM diameter ${fmt(tool.actual_mm, 3)} mm (${fmt(tool.actual_mm / IN, 4)} in)`,
           `Spindle speed: ${Math.round(res.rpm)} rpm (${Math.round(res.sfm)} SFM)`,
           `Cutting feedrate: ${f("feed", res.feed)}`,
@@ -131,7 +139,7 @@
           `Ramp feedrate: ${f("feed", res.ramp)}, ramp angle ${res.rampAngle} deg`,
           `Feed per tooth: ${fmt(res.fz, 4)} mm (${fmt(res.fz / IN, 5)} in)`,
           res.passes ? `Depth per pass (max stepdown): ${fmt(res.docPass, 4)} mm (${fmt(res.docPass / IN, 4)} in) -> ${res.passes} pass${res.passes > 1 ? "es" : ""} for ${fmt(total, 3)} mm total` : `Max stepdown: ${fmt(res.doc, 4)} mm (${fmt(res.doc / IN, 4)} in)`,
-          res.material === "spoilboard" ? `Stepover: ${fmt(res.ae, 1)} mm (${fmt(res.aeFrac * 100, 0)}% of the cutter)` : `Max stepover: ${res.aeFrac >= 0.999 ? "full width (slot)" : fmt(res.ae, 2) + " mm (" + fmt(res.aeFrac * 100, 0) + "% of the tool)"}`,
+          surf(res.material) ? `Stepover: ${fmt(res.ae, 1)} mm (${fmt(res.aeFrac * 100, 0)}% of the cutter)` : `Max stepover: ${res.aeFrac >= 0.999 ? "full width (slot)" : fmt(res.ae, 2) + " mm (" + fmt(res.aeFrac * 100, 0) + "% of the tool)"}`,
         ];
         return lines.join("\n");
       }
@@ -201,11 +209,11 @@
           { id: "notes", label: "Notes", type: "textarea", def: "", wide: true },
         ];
         openForm({
-          title: `Save tested setting: ${tool.name}, ${MAT_LABEL[vals.material]}`, fields, submit: "Save", fold: { label: "The numbers (change them if you ran something different)" },
+          title: `Save tested setting: ${tool.name}, ${App.matLabel(vals.material)}`, fields, submit: "Save", fold: { label: "The numbers (change them if you ran something different)" },
           intro: "Only save settings you actually ran. They become the team's recommendation for this tool and material.",
           values: { rpm: Math.round(res.rpm), feed_mm: Math.round(res.feed), plunge_mm: Math.round(res.plunge), ramp_mm: Math.round(res.ramp), doc_mm: +fmt(res.passes ? res.docPass : res.doc, 4), woc_mm: +fmt(res.ae, 3) },
           onSubmit: async v => {
-            await App.save("recipes", null, { tool_id: tool.id, material: vals.material, op: vals.material === "spoilboard" ? "surface" : vals.op, label: v.label, rpm: v.rpm, feed_mm: v.feed_mm,
+            await App.save("recipes", null, { tool_id: tool.id, material: vals.material, op: surf(vals.material) ? "surface" : vals.op, label: v.label, rpm: v.rpm, feed_mm: v.feed_mm,
               plunge_mm: v.plunge_mm, ramp_mm: v.ramp_mm, doc_mm: v.doc_mm, woc_mm: v.woc_mm, rating: v.rating, notes: v.notes });
             toast("Saved to tested settings");
             update();
@@ -214,7 +222,7 @@
       }
 
       function logJob(res, tool, thicknessMm, minutes) {
-        App.openJobDialog({ material: vals.material, tool_id: tool.id, thickness_mm: vals.material === "spoilboard" ? 0 : thicknessMm, rpm: Math.round(res.rpm), feed_mm: Math.round(res.feed),
+        App.openJobDialog({ material: vals.material, tool_id: tool.id, thickness_mm: surf(vals.material) ? 0 : thicknessMm, rpm: Math.round(res.rpm), feed_mm: Math.round(res.feed),
           doc_mm: +fmt(res.passes ? res.docPass : res.doc, 4), minutes: minutes ? +fmt(minutes, 1) : 0 });
       }
       update();
@@ -223,7 +231,7 @@
 
   // ================================================================== Check my settings
   const checkFields = [
-    { id: "material", label: "Material", type: "seg", def: "aluminum", options: [["aluminum", "Aluminum"], ["polycarbonate", "Polycarbonate"]] },
+    { id: "material", label: "Material", type: "seg", def: "aluminum", options: () => App.matOptions("cut") },
     { id: "toolId", label: "Endmill", type: "select", wide: true, number: true, def: -1, options: () => [...toolList(false).map(t => [t.id, toolLabel(t)]), [0, "Other size…"]] },
     { id: "cDia", label: "Cutting diameter", type: "len", def: 6.35, show: v => !v.toolId },
     { id: "cFlutes", label: "Flutes", type: "int", def: 1, min: 1, max: 12, dp: 0, show: v => !v.toolId },
@@ -238,13 +246,13 @@
     id: "check", title: "Check My Settings", keywords: "check verify sanity chipload too fast too slow cam fusion settings ok rubbing aggressive",
     intro: "Type in the rpm and feed you set in CAM. See if they're sensible for this tool.",
     fields: () => checkFields,
-    init: v => normalizeTool(v, false),
+    init: v => { normalizeMaterial(v, "cut"); normalizeTool(v, false); },
     compute(v) {
       const tool = chosenTool(v, false);
       if (!tool) return note("info", "Pick an endmill, or choose “Other size…” and enter its diameter.");
       const recipe = tool.id ? testedFor(tool.id, v.material, "slot")[0] || null : null;
       let r;
-      try { r = Cnc.checkSettings({ material: v.material, tool, rpm: v.rpm, feed: v.feed, doc: v.doc, ae: v.ae, stick_mm: v.stick, machine: App.machine(), recipe }); }
+      try { r = Cnc.checkSettings({ material: v.material, M: App.matSpec(v.material), tool, rpm: v.rpm, feed: v.feed, doc: v.doc, ae: v.ae, stick_mm: v.stick, machine: App.machine(), recipe }); }
       catch (e) { return note("bad", e.message); }
       const ipt = mm => (U.isImp() ? `${fmt(mm / IN, 5)} in/tooth` : `${fmt(mm, 4)} mm/tooth`);
       const level = r.verdict.level;
@@ -303,10 +311,11 @@
         }
         const tool = chosenTool({ toolId: vals.toolId, cDia: vals.cDia, cFlutes: vals.cFlutes, cMat: "hss" }, true);
         if (!tool || !(vals.ax > 0) || !(vals.ay > 0)) { out.innerHTML = html`<h2>Plan</h2><p class="mut">Enter the cutter and the board size.</p>`.s; return; }
-        const tested = tool.id ? testedFor(tool.id, "spoilboard", "surface") : [];
+        const sk = surfaceKey();
+        const tested = tool.id ? testedFor(tool.id, sk, "surface") : [];
         const recipe = tested[0] || null;
         const step = clamp01((vals.stepover > 0 ? vals.stepover : 70) / 100);
-        const res = Cnc.recommend({ material: "spoilboard", tool, total_mm: Math.max(0.01, vals.depth || 0.5), agg: vals.agg || 1, machine: App.machine(), recipe, stepover: step });
+        const res = Cnc.recommend({ material: sk, M: App.matSpec(sk) || Cnc.MATERIALS.spoilboard, tool, total_mm: Math.max(0.01, vals.depth || 0.5), agg: vals.agg || 1, machine: App.machine(), recipe, stepover: step });
         const mk = (w, l) => Cnc.spoilboardPlan({ diameter: tool.actual_mm, w, l, stepover: step, margin: vals.margin || 0, feed: res.feed, depth: vals.depth || 0.5, docPerPass: res.docPass });
         let planY, planX;
         try { planY = mk(vals.ax, vals.ay); planX = mk(vals.ay, vals.ax); }   // lines along Y step across X, and vice versa
@@ -351,7 +360,7 @@
           `Stepover: ${fmt(step * 100, 0)}% planned; ${plan.lines} lines ${fmt(plan.spacing, 2)} mm apart, running along ${alongY ? "Y" : "X"}`,
           `Time: about ${fmt(plan.totalMin, 0)} min`].join("\n"));
         const lj = $("#logJob", out);
-        if (lj) lj.onclick = () => App.openJobDialog({ name: "Resurface spoilboard", material: "spoilboard", tool_id: tool.id, rpm: Math.round(res.rpm), feed_mm: Math.round(res.feed), doc_mm: +fmt(plan.docPass, 4), minutes: +fmt(plan.totalMin, 0) });
+        if (lj) lj.onclick = () => App.openJobDialog({ name: "Resurface spoilboard", material: sk, tool_id: tool.id, rpm: Math.round(res.rpm), feed_mm: Math.round(res.feed), doc_mm: +fmt(plan.docPass, 4), minutes: +fmt(plan.totalMin, 0) });
       }
       update();
     },

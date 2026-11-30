@@ -542,3 +542,51 @@ test("shared load model is unchanged by the refactor", () => {
   near(r.defl * 1000, 1.6, 0.2);
   assert.ok(r.availW > 2000);
 });
+
+// ------------------------------------------------------------------ materials table and machine packs
+// The rows the server seeds into its materials table (server.py SEED_MATERIALS).
+const SEEDED = {
+  aluminum: { key: "aluminum", name: "Aluminum", kind: "cut", sfm_carbide: 1150, sfm_hss: 280, fz: 0.01565, doc: 1.5875 / 4.6, doc_cap: 1, plunge: 508, ramp: 0.66, kc: 700 },
+  polycarbonate: { key: "polycarbonate", name: "Polycarbonate", kind: "cut", sfm_carbide: 1300, sfm_hss: 600, fz: 0.0357, doc: 3.175 / 4.6, doc_cap: 1.5, plunge: 1016, ramp: 0.75, kc: 150 },
+  spoilboard: { key: "spoilboard", name: "Spoilboard", kind: "surface", sfm_carbide: 1000, sfm_hss: 300, fz: 0.02, doc: 0.5, doc_cap: 1, plunge: 500, ramp: 0.7, kc: 50 },
+};
+
+test("seeded material rows give exactly the built-in results", () => {
+  for (const [key, row] of Object.entries(SEEDED)) {
+    const t = key === "spoilboard" ? FACE : T5;
+    for (const op of key === "spoilboard" ? ["surface"] : Object.keys(Cnc.OPS)) {
+      const a = rec({ material: key, tool: t, op });
+      const b = rec({ material: key, M: Cnc.materialFromRow(row), tool: t, op });
+      for (const k of ["rpm", "feed", "fz", "doc", "docPass", "passes", "plunge", "ramp", "power"]) assert.equal(b[k], a[k], `${key} ${op} ${k}`);
+    }
+  }
+});
+
+test("a custom material from the table drives the model", () => {
+  const delrin = Cnc.materialFromRow({ key: "delrin", name: "Delrin", kind: "cut", sfm_carbide: 900, sfm_hss: 400, fz: 0.03, doc: 0.5, doc_cap: 1.2, plunge: 800, ramp: 0.7, kc: 120 });
+  const r = rec({ material: "delrin", M: delrin, tool: T5 });
+  near(r.fz, 0.03 * 4.6, 1e-9, "chipload scales from the row");
+  near(r.doc, 0.5 * 4.6, 1e-9, "depth per pass scales from the row");
+  assert.equal(r.source, "model");
+  assert.throws(() => rec({ material: "delrin", tool: T5 }), /Unknown material/, "without a spec an unknown key still fails");
+  // a "surface" material uses the facemill model
+  const foam = Cnc.materialFromRow(Object.assign({}, SEEDED.spoilboard, { key: "foam", name: "Foam board", kc: 10 }));
+  const f = rec({ material: "foam", M: foam, tool: FACE, total_mm: 0.5 });
+  assert.equal(f.op, "surface");
+  // and check-my-settings refuses surfacing materials, but takes custom endmill ones
+  assert.throws(() => Cnc.checkSettings({ material: "foam", M: foam, tool: T5, rpm: 20000, feed: 1000, machine: MACHINE }));
+  assert.ok(Cnc.checkSettings({ material: "delrin", M: delrin, tool: T5, rpm: 20000, feed: 2000, machine: MACHINE }).verdict);
+});
+
+test("OMIO spindle advice only shows for the OMIO X8 machine pack (the default)", () => {
+  const slow = tool({ nominal_mm: 12, actual_mm: 12, flute_len_mm: 30, mat: "hss" });   // HSS: the model wants well under 8,000 rpm
+  const omio = /OMIO|community suggests/;
+  const notesFor = machine => rec({ material: "aluminum", tool: slow, machine }).notes.map(n => n.text).join("\n");
+  assert.ok(Cnc.recommend({ material: "aluminum", tool: slow, machine: MACHINE, op: "slot", total_mm: 3 }).rpm < 8000);
+  assert.match(notesFor(MACHINE), omio);
+  assert.match(notesFor(Object.assign({ machine_pack: "omio-x8" }, MACHINE)), omio);
+  assert.doesNotMatch(notesFor(Object.assign({ machine_pack: "none" }, MACHINE)), omio);
+  const chk = machine => Cnc.checkSettings({ material: "aluminum", tool: T5, rpm: 6000, feed: 430, machine }).notes.map(n => n.text).join("\n");
+  assert.match(chk(MACHINE), /OMIO/);
+  assert.doesNotMatch(chk(Object.assign({ machine_pack: "none" }, MACHINE)), /OMIO/);
+});
