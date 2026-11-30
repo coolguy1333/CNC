@@ -1,0 +1,19 @@
+# Changelog
+
+## [2.1.0](https://github.com/coolguy1333/CNC/compare/v2.0.0...v2.1.0) (2026-11-30)
+
+
+### Features
+
+* machine packs, a materials table and an FRC pages switch ([27d9b70](https://github.com/coolguy1333/CNC/commit/27d9b708d2c5739e9c3f5da9ed1eb71315bba4e0))
+* machine packs, materials table, write password, safer backups and proxy settings ([9bac710](https://github.com/coolguy1333/CNC/commit/9bac7109b8c7c296edcbd60948fcd12b711bef26))
+* optional SHOP_WRITE_PASSWORD for writes ([27d9b70](https://github.com/coolguy1333/CNC/commit/27d9b708d2c5739e9c3f5da9ed1eb71315bba4e0))
+
+
+### Bug Fixes
+
+* add TRUST_PROXY and forget the oldest rate-limit entries instead of all of them ([27d9b70](https://github.com/coolguy1333/CNC/commit/27d9b708d2c5739e9c3f5da9ed1eb71315bba4e0))
+* bound offset, ids and tool_id so huge numbers get a 400 instead of a server error ([27d9b70](https://github.com/coolguy1333/CNC/commit/27d9b708d2c5739e9c3f5da9ed1eb71315bba4e0))
+* finish re-rendering settings before the saved toast shows ([4dc6370](https://github.com/coolguy1333/CNC/commit/4dc637060044d2f66ee33a6ae4ce216a58f6df7d))
+* keep pre-import and pre-restore backups, keep 7 daily copies and cap manual backups ([27d9b70](https://github.com/coolguy1333/CNC/commit/27d9b708d2c5739e9c3f5da9ed1eb71315bba4e0))
+* warn at startup when ALLOWED_HOSTS is empty ([27d9b70](https://github.com/coolguy1333/CNC/commit/27d9b708d2c5739e9c3f5da9ed1eb71315bba4e0))
