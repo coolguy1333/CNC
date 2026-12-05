@@ -91,9 +91,11 @@ All optional; leaving them unset keeps the behavior of earlier versions.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `ALLOWED_HOSTS` | empty (any host) | Comma-separated host names; requests for any other `Host` are refused, which blocks DNS-rebinding tricks. A warning is logged at start while it is empty. |
-| `SHOP_WRITE_PASSWORD` | empty (open) | When set, reading stays open but every change needs a sign-in with this password (Settings & Backups). The sign-in lasts 30 days per device; changing the password signs everyone out. |
+| `SHOP_WRITE_PASSWORD` | empty (open) | When set, reading stays open but every change needs a sign-in with this password (Settings & Backups). The sign-in lasts 30 days per device (the server checks the age too, not just the browser); changing the password signs everyone out. |
 | `MACHINE_PACK` | `omio-x8` | Starter data for a new install: `omio-x8` or `none` (see above). Changeable later in Settings. |
-| `TRUST_PROXY` | on | Whether the per-IP write limit believes `X-Real-IP` from a proxy on a private/loopback address (a public peer is never believed). Set `TRUST_PROXY=0` if your proxy passes a client's own `X-Real-IP` header through instead of setting it, or everyone could dodge the limit. WebManager sets this itself. |
+| `TRUST_PROXY` | on | Whether the per-IP write and password limits believe `X-Real-IP` from a proxy listed in `TRUSTED_PROXIES` (any other peer is never believed). The proxy must **overwrite** the header with the visitor's address (nginx: `proxy_set_header X-Real-IP $remote_addr;`); if yours passes a client's own `X-Real-IP` through, set `TRUST_PROXY=0` or everyone could dodge the limits. WebManager sets this itself, and its nginx overwrites the header. |
+| `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated addresses/CIDRs whose `X-Real-IP` is believed, e.g. `127.0.0.1,172.17.0.1`. The default (127/8, ::1, 10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10) fits WebManager, where the proxy reaches the container from the bridge gateway. Narrow it to your proxy's address if other machines on your network can reach the app directly. |
+| `COOKIE_SECURE` | off | `1` always marks the sign-in cookie `Secure` (HTTPS only). Off = `Secure` only when the proxy sends `X-Forwarded-Proto: https`. Turn it on when the site is only reached over HTTPS. |
 | `PORT` / `HOST` / `DATA_DIR` | `8080` / `0.0.0.0` / `./data` | Where to listen and keep data. WebManager sets these. |
 
 ## No password by default: how it stays safe
