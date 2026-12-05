@@ -16,6 +16,7 @@ concurrency:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # Keeps one release PR open with the next version + changelog.
       # Merging that PR bumps VERSION, tags vX.Y.Z and publishes the GitHub release.
