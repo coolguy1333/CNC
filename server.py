@@ -59,9 +59,33 @@ def _env_flag(name, default):
     return v not in ("0", "false", "no", "off")
 
 
-# X-Real-IP is believed only from a non-global (proxy) address, as before. TRUST_PROXY=0 turns that off for setups where
-# the proxy passes a client's own X-Real-IP header through unchanged.
+# X-Real-IP is believed only from a trusted proxy address. The proxy must overwrite the header with the visitor's
+# address (nginx: proxy_set_header X-Real-IP $remote_addr;), never pass a client's own header through. TRUST_PROXY=0
+# turns it off. TRUSTED_PROXIES (comma-separated addresses/CIDRs) narrows which peers count as the proxy; the default
+# is loopback plus private ranges, because under WebManager the app runs in a container and the proxy connects from
+# the container bridge's gateway (a private address), not from 127.0.0.1.
 TRUST_PROXY = _env_flag("TRUST_PROXY", True)
+DEFAULT_TRUSTED_PROXIES = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10"
+
+
+def parse_networks(raw):
+    """Comma-separated addresses/CIDRs -> (networks, bad entries)."""
+    nets, bad = [], []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            bad.append(part)
+    return nets, bad
+
+
+TRUSTED_PROXIES, BAD_TRUSTED_PROXIES = parse_networks(os.environ.get("TRUSTED_PROXIES", "").strip() or DEFAULT_TRUSTED_PROXIES)
+# Mark the sign-in cookie Secure even when the proxy doesn't send X-Forwarded-Proto: https (set it when the site is only
+# ever reached over HTTPS). Unset = Secure only on requests the proxy reports as HTTPS, as before.
+COOKIE_SECURE = _env_flag("COOKIE_SECURE", False)
 # Empty = open, as before. When set, every write needs a sign-in with this password (reading stays open).
 SHOP_WRITE_PASSWORD = os.environ.get("SHOP_WRITE_PASSWORD", "")
 AUTH_COOKIE = "shop_write"
@@ -435,23 +459,24 @@ def backup_db(reason="auto"):
     src = db_path()
     if not src.exists():
         return None
-    d = backup_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    tag = re.sub(r"[^a-z0-9]", "", reason.lower())[:12] or "auto"
-    name, i = f"shop-{stamp}-{tag}.sqlite3", 1
-    while (d / name).exists():
-        name, i = f"shop-{stamp}-{i}-{tag}.sqlite3", i + 1
-    s = sqlite3.connect(src, timeout=10)
-    t = sqlite3.connect(d / name)
-    try:
-        s.backup(t)
-    finally:
-        t.close()
-        s.close()
-    _last_backup[0] = time.time()
-    rotate_backups()
-    return name
+    with _db_lock:   # one backup at a time: the free-name check below and the rotation aren't atomic on their own
+        d = backup_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        tag = re.sub(r"[^a-z0-9]", "", reason.lower())[:12] or "auto"
+        name, i = f"shop-{stamp}-{tag}.sqlite3", 1
+        while (d / name).exists():
+            name, i = f"shop-{stamp}-{i}-{tag}.sqlite3", i + 1
+        s = sqlite3.connect(src, timeout=10)
+        t = sqlite3.connect(d / name)
+        try:
+            s.backup(t)
+        finally:
+            t.close()
+            s.close()
+        _last_backup[0] = time.time()
+        rotate_backups()
+        return name
 
 
 def backup_tag(name):
@@ -491,8 +516,10 @@ def newest_backup_time():
 
 
 def maybe_auto_backup():
-    if time.time() - max(_last_backup[0], newest_backup_time()) > AUTO_BACKUP_SECONDS:
-        backup_db("auto")
+    # Under the DB lock, so two writes finishing together can't both decide a backup is due and snapshot/rotate at once.
+    with _db_lock:
+        if time.time() - max(_last_backup[0], newest_backup_time()) > AUTO_BACKUP_SECONDS:
+            backup_db("auto")
 
 
 def list_backups():
@@ -821,10 +848,28 @@ def auth_secret():
     return key
 
 
-def auth_token(password=None):
-    """Cookie value for a signed-in browser. It depends on the password, so changing the password signs everyone out."""
+def auth_token(password=None, issued=None):
+    """Cookie value for a signed-in browser: "<issued-at>.<signature>". The signature covers the password, so changing
+    the password signs everyone out, and the issue time, so the server refuses the cookie after AUTH_MAX_AGE."""
     pw = SHOP_WRITE_PASSWORD if password is None else password
-    return hmac.new(auth_secret(), b"write|" + hashlib.sha256(pw.encode()).digest(), hashlib.sha256).hexdigest()
+    issued = int(time.time()) if issued is None else int(issued)
+    msg = b"write|" + hashlib.sha256(pw.encode()).digest() + b"|" + str(issued).encode()
+    return f"{issued}." + hmac.new(auth_secret(), msg, hashlib.sha256).hexdigest()
+
+
+AUTH_TOKEN_RE = re.compile(r"^(\d{1,12})\.[0-9a-f]{64}$")
+
+
+def auth_token_ok(value, now=None):
+    """True for a well-formed, correctly signed cookie for the current password that is under AUTH_MAX_AGE old."""
+    m = AUTH_TOKEN_RE.match(value) if isinstance(value, str) else None
+    if not m:   # also keeps non-ASCII text away from compare_digest, which would raise
+        return False
+    issued = int(m.group(1))
+    now = time.time() if now is None else now
+    if not now - AUTH_MAX_AGE <= issued <= now + 60:
+        return False
+    return hmac.compare_digest(value.encode(), auth_token(issued=issued).encode())
 
 
 def password_ok(given):
@@ -834,6 +879,9 @@ def password_ok(given):
 
 def startup_warnings():
     out = []
+    if BAD_TRUSTED_PROXIES:
+        out.append("TRUSTED_PROXIES has entries that aren't addresses or networks and were ignored: "
+                   + ", ".join(BAD_TRUSTED_PROXIES))
     if not ALLOWED_HOSTS:
         out.append("ALLOWED_HOSTS is empty, so requests for any host name are answered. Set it to the address people use "
                    "(for example ALLOWED_HOSTS=shop.example.org) to block DNS-rebinding tricks.")
@@ -846,14 +894,25 @@ def startup_warnings():
 _static_cache = {}
 
 
-def client_ip(peer, forwarded):
-    """The address to rate-limit. X-Real-IP is believed only when the connection comes from a private/loopback address
-    (a reverse proxy), so a direct client can't dodge the limit by inventing the header."""
+def trusted_proxy(peer):
     try:
-        if TRUST_PROXY and forwarded and not ipaddress.ip_address(peer).is_global:   # loopback, private, link-local, CGNAT: a proxy on our own network
-            return str(ipaddress.ip_address(forwarded.strip()[:64]))
+        ip = ipaddress.ip_address(peer)
     except ValueError:
-        pass
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in TRUSTED_PROXIES)
+
+
+def client_ip(peer, forwarded):
+    """The address to rate-limit. X-Real-IP is believed only when the connection comes from a trusted proxy address
+    (TRUSTED_PROXIES: loopback/private by default), so a direct client can't dodge the limit by inventing the header.
+    The proxy has to overwrite X-Real-IP with the visitor's address; WebManager's nginx does."""
+    if TRUST_PROXY and forwarded and trusted_proxy(peer):
+        try:
+            return str(ipaddress.ip_address(forwarded.strip()[:64]))
+        except ValueError:
+            pass
     return peer
 
 
@@ -894,11 +953,10 @@ class Handler(BaseHTTPRequestHandler):
         """True when writes are open (no SHOP_WRITE_PASSWORD) or this browser signed in with the current password."""
         if not SHOP_WRITE_PASSWORD:
             return True
-        c = self.cookie(AUTH_COOKIE)
-        return bool(c) and hmac.compare_digest(c, auth_token())
+        return auth_token_ok(self.cookie(AUTH_COOKIE))
 
     def auth_cookie(self, value, max_age):
-        secure = "; Secure" if self.https() else ""
+        secure = "; Secure" if COOKIE_SECURE or self.https() else ""
         return f"{AUTH_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def send(self, code, body=b"", ctype="application/json", extra=None, gz=None):

@@ -16,6 +16,10 @@
       "name": "MACHINE_PACK",
       "description": "Starter data for a new install: omio-x8 (the OMIO X8's tools, tested settings, guide and advice) or none (a generic CNC router). Can be changed later on the Settings page.",
       "default": "omio-x8"
+    },
+    {
+      "name": "COOKIE_SECURE",
+      "description": "Optional. 1 = always mark the sign-in cookie Secure (send it over HTTPS only). Leave empty to mark it Secure only when the proxy reports HTTPS."
     }
   ]
 }

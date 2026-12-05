@@ -116,6 +116,33 @@ class WritePasswordTest(Base):
         self.assertEqual(self.req("POST", "/api/tools", {}, headers={"Cookie": "shop_write=" + "0" * 64})[0], 401)
         self.assertEqual(self.login("correct horse", Origin="https://evil.example")[0], 403)
 
+    def test_odd_cookie_values_are_refused_not_crashed(self):
+        for value in ("caf\u00e9", "\u00ff" * 64, "123." + "g" * 64, "1." + "0" * 64, "x"):
+            self.assertEqual(self.req("POST", "/api/tools", {}, headers={"Cookie": "shop_write=" + value})[0], 401, value)
+
+    def test_sign_in_expires_on_the_server(self):
+        now = server.time.time()
+        fresh = server.auth_token()
+        self.assertTrue(server.auth_token_ok(fresh))
+        old = server.auth_token(issued=now - server.AUTH_MAX_AGE - 10)
+        self.assertFalse(server.auth_token_ok(old))                                   # older than 30 days
+        self.assertFalse(server.auth_token_ok(server.auth_token(issued=now + 3600)))  # from the future
+        stamp, sig = fresh.split(".")
+        self.assertFalse(server.auth_token_ok(f"{int(stamp) + 1}.{sig}"))           # issue time can't be edited
+        self.assertEqual(self.req("POST", "/api/tools", {}, headers={"Cookie": "shop_write=" + old})[0], 401)
+
+    def test_cookie_secure_flag(self):
+        _, _, hdrs = self.login("correct horse")
+        self.assertNotIn("Secure", hdrs["Set-Cookie"])
+        _, _, hdrs = self.login("correct horse", **{"X-Forwarded-Proto": "https"})
+        self.assertIn("Secure", hdrs["Set-Cookie"])
+        server.COOKIE_SECURE = True
+        try:
+            _, _, hdrs = self.login("correct horse")
+            self.assertIn("; Secure", hdrs["Set-Cookie"])
+        finally:
+            server.COOKIE_SECURE = False
+
     def test_password_guessing_is_rate_limited(self):
         codes = [self.login("guess")[0] for _ in range(server.LOGIN_CAP + 2)]
         self.assertEqual(codes[:server.LOGIN_CAP], [403] * server.LOGIN_CAP)
@@ -140,6 +167,34 @@ class ProxyAndRateTest(unittest.TestCase):
         self.assertEqual(server.client_ip("10.0.0.2", "junk"), "10.0.0.2")
         server.TRUST_PROXY = False
         self.assertEqual(server.client_ip("10.0.0.2", "203.0.113.9"), "10.0.0.2")
+
+    def test_trusted_proxies_can_be_narrowed(self):
+        saved = server.TRUSTED_PROXIES
+        try:
+            server.TRUSTED_PROXIES, bad = server.parse_networks("127.0.0.1, 172.17.0.1/32, nonsense")
+            self.assertEqual(bad, ["nonsense"])
+            self.assertEqual(server.client_ip("127.0.0.1", "203.0.113.9"), "203.0.113.9")
+            self.assertEqual(server.client_ip("172.17.0.1", "203.0.113.9"), "203.0.113.9")
+            self.assertEqual(server.client_ip("::ffff:172.17.0.1", "203.0.113.9"), "203.0.113.9")
+            self.assertEqual(server.client_ip("10.0.0.2", "203.0.113.9"), "10.0.0.2")   # private but not listed
+        finally:
+            server.TRUSTED_PROXIES = saved
+
+    def test_auto_backup_runs_once_when_writes_race(self):
+        import threading
+        saved_dir, saved_last = server.DATA_DIR, server._last_backup[0]
+        server.DATA_DIR = Path(tempfile.mkdtemp())
+        try:
+            server.init_db(backup=False)
+            server._last_backup[0] = 0.0
+            threads = [threading.Thread(target=server.maybe_auto_backup) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            self.assertEqual(len([f for f in server.backup_dir().iterdir() if f.name.endswith("-auto.sqlite3")]), 1)
+        finally:
+            server.DATA_DIR, server._last_backup[0] = saved_dir, saved_last
 
     def test_env_flag_parsing(self):
         for raw, want in (("", True), ("1", True), ("true", True), ("yes", True), ("0", False), ("false", False),
