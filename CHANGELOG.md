@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.1](https://github.com/coolguy1333/CNC/compare/v2.1.0...v2.1.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* harden sign-in cookie, proxy trust and auto-backup ([4cef5b4](https://github.com/coolguy1333/CNC/commit/4cef5b4ce2765a430ad4a718164330932c524971))
+* harden sign-in cookie, proxy trust and auto-backup ([e9f79b7](https://github.com/coolguy1333/CNC/commit/e9f79b770c52b0e8a045198f8af8e2df473709e3))
+
 ## [2.1.0](https://github.com/coolguy1333/CNC/compare/v2.0.0...v2.1.0) (2026-11-30)
 
 
