@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.2](https://github.com/coolguy1333/CNC/compare/v2.1.1...v2.1.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* replace personal email with routing address ([4d13d74](https://github.com/coolguy1333/CNC/commit/4d13d748da901a435a2553587ecc725758c5ce1e))
+* replace personal email with routing address ([24de514](https://github.com/coolguy1333/CNC/commit/24de51441c0fb194a9ced432ac7f0cd79dab3cc6))
+
 ## [2.1.1](https://github.com/coolguy1333/CNC/compare/v2.1.0...v2.1.1) (2026-12-05)
 
 
