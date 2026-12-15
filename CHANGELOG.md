@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.3](https://github.com/coolguy1333/CNC/compare/v2.1.2...v2.1.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* remove owner-specific setup details ([95f0394](https://github.com/coolguy1333/CNC/commit/95f039481fd94b540a55ada058df94736a64f859))
+* remove owner-specific setup details ([f417c74](https://github.com/coolguy1333/CNC/commit/f417c74b99a4ea8b27895b57fa0488bc62c885b5))
+
 ## [2.1.2](https://github.com/coolguy1333/CNC/compare/v2.1.1...v2.1.2) (2026-12-14)
 
 
