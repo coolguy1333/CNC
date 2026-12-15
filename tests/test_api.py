@@ -377,11 +377,11 @@ class SecurityTest(Base):
         self.assertEqual(self.req("POST", "/api/inventory", body, headers={"Content-Type": "Application/JSON; charset=utf-8"})[0], 201)
 
     def test_client_ip_only_trusts_proxies(self):
-        self.assertEqual(server.client_ip("10.1.2.3", "203.0.113.9"), "203.0.113.9")
+        self.assertEqual(server.client_ip("10.0.0.3", "203.0.113.9"), "203.0.113.9")
         self.assertEqual(server.client_ip("127.0.0.1", "203.0.113.9"), "203.0.113.9")
         self.assertEqual(server.client_ip("8.8.8.8", "203.0.113.9"), "8.8.8.8")   # a direct public client can't pick its own address
-        self.assertEqual(server.client_ip("10.1.2.3", "not-an-ip"), "10.1.2.3")
-        self.assertEqual(server.client_ip("10.1.2.3", None), "10.1.2.3")
+        self.assertEqual(server.client_ip("10.0.0.3", "not-an-ip"), "10.0.0.3")
+        self.assertEqual(server.client_ip("10.0.0.3", None), "10.0.0.3")
 
     def test_server_header_does_not_leak_versions(self):
         self.assertEqual(self.req("GET", "/api/health")[2]["Server"].strip(), "ShopToolkit")
